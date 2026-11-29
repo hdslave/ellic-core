@@ -2,6 +2,8 @@
 // Copyright (C) 2026 Kerem Kilic (Ellic Studio)
 #pragma once
 #include "melodee/model/project.h"
+#include <array>
+#include <cstdint>
 #include <vector>
 
 // Sequence links. A scene (a sequence on screen) keeps a pattern, or off, for each track (Track::in_scene):
@@ -163,14 +165,20 @@ inline bool blank_pattern(const Pattern& p) {
     return p.empty() && p.motion.empty() && p.punches.empty() && p.euclids.empty() && !p.follow.on();
 }
 
+// A track's patterns, a bit each (as TrackFreeze holds them, model/print.h).
+using PatternBits = std::array<uint64_t, (pattern_count + 63) / 64>;
+
 // Where a sequence copy puts track t's pattern `from`: the first blank pattern after it (round) that no scene but `but`
-// keeps, no song clip plays, and the track is not on or chaining; -1 when there is none.
-inline int free_pattern(const Project& project, const PatternBank& bank, unsigned t, unsigned from, unsigned but) {
+// keeps, no song clip plays, no print plays in place of (`held`, those frozen: one without notes holds a plug-in's own
+// sequence), and the track is not on or chaining; -1 when there is none.
+inline int free_pattern(const Project& project, const PatternBank& bank, unsigned t, unsigned from, unsigned but,
+                        const PatternBits* held = nullptr) {
     t %= track_count; but %= pattern_count;
     const auto& track = project.tracks[t];
     for (unsigned k = 1; k < pattern_count; ++k) {
         const unsigned p = (from + k) % pattern_count;
         if (p == track.pattern % pattern_count || !blank_pattern(bank.at[t][p])) continue;
+        if (held && ((*held)[p / 64] >> (p % 64) & 1)) continue;
         bool taken = false;
         for (unsigned n = 0; n < pattern_count && !taken; ++n) taken = n != but && track.in_scene[n] == p + 1;
         for (unsigned c = 0; c < track.chain_count && c < max_chain && !taken; ++c) taken = track.chain[c] % pattern_count == p;
@@ -187,9 +195,10 @@ struct PatternCopy {
 
 // SHIFT + ERASE on Sequences: scene `to` becomes a copy of scene `from`, its name, tempo and colour, what it keeps for
 // each track and the mutes. Each pattern it keeps goes to a copy in the track's free_pattern(), listed in `copies` for
-// the caller to make, so the two scenes are edited apart. Returns how many tracks had no free pattern: those keep the
-// same pattern in both.
-inline unsigned copy_scene_links(Project& project, const PatternBank& bank, unsigned from, unsigned to, std::vector<PatternCopy>& copies) {
+// the caller to make, so the two scenes are edited apart (`held`: each track's frozen patterns, none taken). Returns how
+// many tracks had no free pattern: those keep the same pattern in both.
+inline unsigned copy_scene_links(Project& project, const PatternBank& bank, unsigned from, unsigned to, std::vector<PatternCopy>& copies,
+                                 const std::array<PatternBits, track_count>* held = nullptr) {
     from %= pattern_count; to %= pattern_count;
     if (from == to) return 0;
     unsigned shared = 0;
@@ -199,7 +208,7 @@ inline unsigned copy_scene_links(Project& project, const PatternBank& bank, unsi
         uint8_t value = track.in_scene[from];
         const int target = scene_target(track, from);
         if (track.used() && target >= 0) {
-            const int into = free_pattern(project, bank, t, unsigned(target), to);
+            const int into = free_pattern(project, bank, t, unsigned(target), to, held ? &(*held)[t] : nullptr);
             if (into >= 0) {
                 copies.push_back({uint8_t(t), uint8_t(target), uint8_t(into)});
                 value = scene_value(into);

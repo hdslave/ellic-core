@@ -1532,14 +1532,16 @@ void EngineHost::engine_pressure(Slot& slot, int key, float value) {
     if (!keep_call(slot, call)) make_call(unsigned(&slot - slots.data()), slot, call);
 }
 
-// Freeze plan F2b: whether the track's engine hears the song stopped from frame `at` on (Slot::hears_stop). A block
-// played in one dispatch keeps the frames it changed on for play_calls(): two changes on a frame cancel, and past four
-// a block the last two do (the state between them is lost, never the one it ends in).
-void EngineHost::follow_stop(Slot& slot, unsigned at, bool whole) {
-    const bool stop = slot.freeze && !slot.shared && (slot.print_on || slot.silent || !running);
-    if (stop == slot.hears_stop) return;
+// Freeze plan F2b: whether the track's plug-in hears the song stopped from frame `at` on (Slot::hears_stop). A block
+// played in one dispatch keeps the frames it changed on for play_calls() while the song plays (stopped, the clock it
+// hears is the same either way, so nothing is cut): two changes on a frame cancel, and past four a block the last two
+// do (the state between them is lost, never the one it ends in). Nothing else is ever cut: an engine sounds the same
+// however a block is split only to the sample its tests ask (set_split_cuts()). Once the transport stops inside a block
+// (a timed Stop, the song's end) one that hears it stopped stays so: every plug-in hears Stop from the next block.
+void EngineHost::follow_stop(Slot& slot, bool stop, unsigned at, bool whole) {
+    if (stop == slot.hears_stop || (!running && slot.hears_stop)) return; // stopped inside a block: it stays stopped
     slot.hears_stop = stop;
-    if (!whole) return;
+    if (!whole || !fx_clock->playing) return;
     if (slot.stop_count && slot.stop_frames[slot.stop_count - 1] == at) { --slot.stop_count; return; }
     if (slot.stop_count == slot.stop_frames.size()) { --slot.stop_count; return; }
     slot.stop_frames[slot.stop_count++] = uint16_t(at);
@@ -3603,17 +3605,18 @@ void EngineHost::render(int32_t* out, unsigned frames, float volume, const int32
     keyed_pad = pad_keyed;
     keyed_plugin = plug_keyed;
     cut_count = 0;
-    // Freeze plan F2b: where each engine's hearing of the song starts this block (Slot::hears_stop), and the frozen tracks
-    // whose plug-in another track plays too.
-    bool any_frozen = false;
-    for (auto& slot : slots) { slot.stop_from = slot.hears_stop; slot.stop_count = 0; slot.shared = false; any_frozen |= slot.freeze != nullptr; }
-    if (any_frozen)
-        for (unsigned a = 0; a < track_count; ++a) {
-            const PluginRunner* runner = slots[a].engine == &slots[a].plugin ? slots[a].plugin.attached() : nullptr;
-            if (!runner) continue;
-            for (unsigned b = a + 1; b < track_count; ++b)
-                if (slots[b].engine == &slots[b].plugin && slots[b].plugin.attached() == runner) slots[a].shared = slots[b].shared = true;
-        }
+    // Freeze plan F2b: where each plug-in's hearing of the song starts this block (Slot::hears_stop), and the tracks that
+    // play the same plug-in (a track frozen on a bar of this block needs them too).
+    for (auto& slot : slots) { slot.stop_from = slot.hears_stop; slot.stop_count = 0; slot.partners = 0; }
+    for (unsigned a = 0; a < track_count; ++a) {
+        const PluginRunner* runner = slots[a].engine == &slots[a].plugin ? slots[a].plugin.attached() : nullptr;
+        if (!runner) continue;
+        for (unsigned b = a + 1; b < track_count; ++b)
+            if (slots[b].engine == &slots[b].plugin && slots[b].plugin.attached() == runner) {
+                slots[a].partners |= 1u << b;
+                slots[b].partners |= 1u << a;
+            }
+    }
     block_frames = frames;
     unsigned done = 0;
     while (done < frames) {
@@ -3638,7 +3641,11 @@ void EngineHost::render(int32_t* out, unsigned frames, float volume, const int32
         // Ratchets' hits on their frames: the run ends where the next one is due.
         n = std::min(n, next_hit());
         block_at = done;
-        for (auto& slot : slots) follow_stop(slot, done, whole);
+        { // freeze plan F2b: a plug-in hears the song stopped once every track playing it would
+            uint32_t wants = 0;
+            for (unsigned t = 0; t < track_count; ++t) wants |= uint32_t(wants_stop(slots[t])) << t;
+            for (unsigned t = 0; t < track_count; ++t) follow_stop(slots[t], (wants >> t & 1) && !(slots[t].partners & ~wants), done, whole);
+        }
         for (unsigned t = 0; t < track_count; ++t) run_hits(t, slots[t], n);
         // Note-offs and late arp notes first, track by track (they may send MIDI out), then the engines, each
         // track's apart: on the render workers too when there is enough to share (render_pool.h).

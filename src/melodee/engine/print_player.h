@@ -85,6 +85,9 @@ struct FreezePack {
     bool deep = false;
     uint32_t serial = 0; // identifies the shell request
     bool clock_rejected = false; // set by the audio thread before retiring an incompatible deep pack
+    // Its track's plug-in hears the transport (model/print.h's hears_transport()): while a print plays in its place, or
+    // the track is stopped, that plug-in hears the song stopped (EngineHost's held_clock). No other engine is touched.
+    bool transport = false;
     std::array<PrintClip*, pattern_count> clips {};
     std::vector<std::unique_ptr<PrintClip>> owned;
 };

@@ -9105,7 +9105,9 @@ void freeze_self_playing() {
     project->tempo = 1200; project->swing = 50;
     const uint32_t ticks = played_pattern(bank->at[0][0], speed_normal).length;
 
-    auto pack = [&] { // A1's print as the print engine makes it, held whole; A2 has none
+    // A1's print as the print engine makes it, held whole; A2 has none. `transport`: the plug-in hears the transport
+    // (TRANSPORT on, as the app's packs say), for track `track`.
+    auto pack = [&](bool transport = true, uint8_t track = 0) {
         auto p = std::make_unique<Project>(*project);
         auto b = std::make_unique<PatternBank>(*bank);
         print_project(*p, *b, 0, 0);
@@ -9122,6 +9124,8 @@ void freeze_self_playing() {
         c->hold_whole(std::move(frames), uint32_t(std::lround(rate)), uint32_t(a.pass), PrintTail::Loop);
         auto* out = new FreezePack;
         out->tap = PrintTap::PostFx;
+        out->transport = transport;
+        out->track = track;
         out->owned.push_back(std::move(c));
         out->clips[0] = out->owned.back().get();
         return out;
@@ -9215,11 +9219,108 @@ void freeze_self_playing() {
     {   // Unfreeze in the second pass: the print fades out (a few milliseconds) and the plug-in plays on where the song
         // is, as it does unfrozen
         const unsigned thaw = unsigned(pass * 3 / 2 / 128);
+        bool slept = false; // under its print first
         auto frozen = run(pack(), [&](EngineHost& host, unsigned b) {
-            if (b == thaw) host.send({Command::Type::Freeze, 0});
+            if (b == thaw) { slept = host.sleeping_tracks() & 1; host.send({Command::Type::Freeze, 0}); }
         });
-        CHECK(frozen.host->frozen_tracks() == 0 && frozen.plugin->heard_playing > 0);
+        CHECK(slept && frozen.host->frozen_tracks() == 0 && frozen.plugin->heard_playing > 0);
         CHECK(differ(live, frozen, size_t(thaw) * 128 + size_t(rate / 20)) == 0);
+    }
+    // Frozen on a bar line while the song plays (Freeze sent with a value: it waits for the bar), the bar inside a block.
+    const unsigned asked = unsigned(pass * 3 / 2 / 128), seam_block = unsigned(2 * pass / 128), seam = unsigned(2 * pass % 128);
+    CHECK(seam != 0);
+    auto at_bar = [&](FreezePack* p, unsigned track = 0) { Command c {Command::Type::Freeze, uint8_t(track), 0, 0, 1}; c.freeze = p; return c; };
+    auto renders_in = [](const SequencerRunner& plugin, uint64_t block) {
+        std::vector<SequencerRunner::Heard> out;
+        for (const auto& h : plugin.renders) if (h.block == block) out.push_back(h);
+        return out;
+    };
+    {   // From the bar's frame the plug-in hears the song stopped: that block in two renders, playing up to the bar
+        auto frozen = run(nullptr, [&](EngineHost& host, unsigned b) { if (b == asked) CHECK(host.send(at_bar(pack()))); });
+        const auto heard = renders_in(*frozen.plugin, frozen.plugin->renders.front().block + seam_block);
+        CHECK(heard.size() == 2 && heard[0].playing && heard[0].at == 0 && heard[0].frames == seam && !heard[1].playing && heard[1].at == seam);
+        CHECK(differ(live, frozen) == 0);
+    }
+    {   // A plug-in that does not hear the transport (TRANSPORT off): nothing changes for it, so its block is not cut
+        // at the bar (an engine is played in one piece a block where nothing else cuts it). Nor is any other engine's.
+        auto frozen = run(nullptr, [&](EngineHost& host, unsigned b) { if (b == asked) CHECK(host.send(at_bar(pack(false)))); });
+        const auto heard = renders_in(*frozen.plugin, frozen.plugin->renders.front().block + seam_block);
+        CHECK(heard.size() == 1 && heard[0].playing && heard[0].frames == 128);
+        CHECK(frozen.plugin->heard_stopped == 0 && frozen.host->frozen_tracks() == 1);
+    }
+    {   // Frozen on the bar while a live track plays the same plug-in: it hears the song play throughout, the bar's
+        // block too (one plug-in never hears Play and Stop by turns)
+        auto both = std::make_unique<Project>(*project);
+        synth(both->tracks[1], 0);
+        auto frozen = run(nullptr, [&](EngineHost& host, unsigned b) { if (b == asked) CHECK(host.send(at_bar(pack()))); }, both.get());
+        CHECK(frozen.host->frozen_tracks() == 1 && frozen.plugin->heard_playing > 0 && frozen.plugin->heard_stopped == 0);
+    }
+    {   // Both tracks that play it frozen: no track plays it live, so it hears the song stopped and sleeps
+        auto both = std::make_unique<Project>(*project);
+        synth(both->tracks[1], 0);
+        auto frozen = run(pack(), [&](EngineHost& host, unsigned b) {
+            if (!b) CHECK(host.send([&] { Command c {Command::Type::Freeze, 1}; c.freeze = pack(true, 1); return c; }()));
+        }, both.get());
+        CHECK(frozen.host->frozen_tracks() == 3 && frozen.plugin->heard_playing == 0 && frozen.plugin->heard_stopped > 0);
+        CHECK(frozen.host->sleeping_tracks() == 3);
+    }
+    {   // A timed Stop inside a block while the frozen track plays A2 live: it hears Play to the block's end, as every
+        // other plug-in does and as it does unfrozen (the song's clock is the block's)
+        const unsigned launch = unsigned(pass * 3 / 2 / 128), stop = unsigned(3 * pass / 128);
+        auto timed_stop = [&](EngineHost& host, unsigned b) {
+            if (b == launch) host.send({Command::Type::Pattern, 0, 0, 0, 1});
+            if (b == stop) { Command c {Command::Type::Stop}; c.timed = true; c.at = uint32_t(b * 128 + 64); CHECK(host.send(c)); }
+        };
+        auto unfrozen = run(nullptr, timed_stop);
+        auto frozen = run(pack(), timed_stop);
+        CHECK(frozen.host->pattern_of(0) == 1 && !frozen.host->playing());
+        const auto want = renders_in(*unfrozen.plugin, unfrozen.plugin->renders.front().block + stop);
+        const auto heard = renders_in(*frozen.plugin, frozen.plugin->renders.front().block + stop);
+        CHECK(!want.empty() && want.size() == heard.size());
+        for (size_t k = 0; k < want.size(); ++k) CHECK(heard[k].playing == want[k].playing && heard[k].at == want[k].at && heard[k].frames == want[k].frames);
+        CHECK(std::all_of(heard.begin(), heard.end(), [](const SequencerRunner::Heard& h) { return h.playing; }));
+    }
+    {   // A timed Stop inside a block while its print plays, its engine still awake (it sleeps a second after it falls
+        // quiet): it heard the song stopped, and hears no Play after the Stop either
+        const unsigned stop = 100;
+        bool awake = false;
+        auto frozen = run(pack(), [&](EngineHost& host, unsigned b) {
+            if (b != stop) return;
+            awake = !(host.sleeping_tracks() & 1);
+            Command c {Command::Type::Stop}; c.timed = true; c.at = uint32_t(b * 128 + 64); CHECK(host.send(c));
+        });
+        CHECK(awake && !frozen.host->playing() && frozen.plugin->heard_playing == 0 && frozen.plugin->heard_stopped > 0);
+        CHECK(!renders_in(*frozen.plugin, frozen.plugin->renders.front().block + stop).empty());
+    }
+    {   // A count-in ending inside a block: the song's clock does not play that block, so where the frozen plug-in's
+        // hearing changes (its print starts) nothing is cut, the clock it hears being the same either way. At 290 BPM
+        // the count-in's bar ends before the engine falls asleep, and inside a block.
+        project->tempo = 2900;
+        auto fast = std::make_unique<Project>(*project);
+        auto* frozen_pack = pack();
+        project->tempo = 1200;
+        auto plugin = std::make_unique<SequencerRunner>();
+        auto host = std::make_unique<EngineHost>();
+        host->load(*fast, *bank);
+        CHECK(host->offer_plugin(0, plugin.get()));
+        Command c {Command::Type::Freeze, 0};
+        c.freeze = frozen_pack;
+        CHECK(host->send(c));
+        host->send({Command::Type::Play, 1}); // with a count-in
+        std::vector<int32_t> o(256);
+        bool counted = false, started_inside = false;
+        for (unsigned b = 0; b < 600; ++b) {
+            const bool before = host->count_in() != 0;
+            host->render(o.data(), 128, 1);
+            counted |= before;
+            if (before && !host->count_in() && host->playing()) {
+                started_inside = !(host->sleeping_tracks() & 1);
+                break;
+            }
+        }
+        CHECK(counted && started_inside);
+        for (size_t k = 1; k < plugin->renders.size(); ++k) CHECK(plugin->renders[k].block != plugin->renders[k - 1].block);
+        CHECK(plugin->heard_playing == 0);
     }
     std::puts("freeze self-playing ok");
 }

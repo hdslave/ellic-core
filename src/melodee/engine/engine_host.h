@@ -566,11 +566,15 @@ private:
         FreezePack* freeze_leaving = nullptr;
         bool print_on = false, awake = true, print_post = true; // print_post: its prints' tap (kept for a fade's end)
         uint32_t quiet = 0;
-        // Its engine hears the song stopped (held_clock): frozen, and its print playing in its place or the track
-        // stopped (a STOP, a song row without it), unless a track playing live shares its plug-in (`shared`, which
-        // would hear Play and Stop by turns). `hears_stop` as it is now, `stop_from` at the block's start, and the frames it
-        // changed on since (a block played in one dispatch renders after it is sequenced: each part hears its own).
-        bool hears_stop = false, stop_from = false, shared = false;
+        // Its plug-in hears the song stopped (held_clock): frozen with a pack whose plug-in hears the transport
+        // (FreezePack::transport), and its print playing in its place or the track stopped (a STOP, a song row without
+        // it), unless another track playing the same plug-in does not (`partners`, a bit a track: one plug-in hears
+        // Play and Stop by turns otherwise). `hears_stop` as it is now, `stop_from` at the block's start, and the
+        // frames it changed on since while the song plays (a block played in one dispatch renders after it is
+        // sequenced: each part hears its own; stopped, the two clocks are the same).
+        bool hears_stop = false, stop_from = false;
+        uint32_t partners = 0;
+        static_assert(track_count <= 32, "Slot::partners: a bit a track");
         uint8_t stop_count = 0;
         std::array<uint16_t, 4> stop_frames {};
         std::bitset<256> hand {};
@@ -597,7 +601,11 @@ private:
     void make_call(unsigned t, Slot& slot, const EngineCall& call); // one kept call, now
     void render_engine(unsigned t, Slot& slot, unsigned at, unsigned frames, bool stopped = false); // the engine's frames [at, at + frames)
     void plugin_key(Slot& slot, unsigned at, unsigned frames); // its plug-in's key port for them, into key_pad_l / key_pad_r
-    void follow_stop(Slot& slot, unsigned at, bool whole); // freeze plan F2b: whether its engine hears the song stopped
+    // Freeze plan F2b: whether its plug-in would hear the song stopped, and whether it does from frame `at` on.
+    static bool wants_stop(const Slot& slot) {
+        return slot.freeze && slot.freeze->transport && slot.engine == &slot.plugin && (slot.print_on || slot.silent);
+    }
+    void follow_stop(Slot& slot, bool stop, unsigned at, bool whole);
     void play_calls(unsigned t, Slot& slot, unsigned frames);   // the engine over the whole block, each call at its frame
     std::atomic<bool> whole_blocks {true};
     int keyed_pad = -1;                            // this block's: the Sidechain's key track, when its key is one kit pad
