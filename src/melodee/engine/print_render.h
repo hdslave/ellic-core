@@ -73,6 +73,23 @@ struct ProbeNote {
 std::vector<float> render_notes(EngineHost& host, unsigned track, std::vector<ProbeNote> notes, uint64_t frames, PrintTap tap,
                                 const std::function<bool()>& keep_going = {});
 
+// Flatten (engine/pad_flatten.h): kit pad `pad` of track `track` of `host` (holding a flatten_project()), whose
+// sound is `sound`, hit once at velocity 127 and kept as the kit's engine leaves it (Pre FX), from the hit (moved back
+// by the engine's latency), times flatten_gain. A one shot plays out; Note On is held until its region has played
+// through (a cloud, which has no end of its own: `cloud_hold` device frames), then let go; either's tail is kept until
+// it stays below -70 dB for 1.5 s (`most_tail` seconds after its voices end at most) and its quiet end cut off. A loop
+// (not a cloud's) is held through its first pass and two turns round its loop: `loop_at` is where the second turn
+// starts, and what is kept ends where it comes round again, so a loop of it from `loop_at` plays that turn over and
+// over with what rang over from the turn before. A one shot's looping cloud ends at `cloud_hold`. More than `most`
+// device frames before it is through: "too long". The host must not be playing.
+struct PadAudio {
+    std::vector<float> left, right; // device frames
+    int64_t loop_at = -1;           // a loop's: the frame its kept turn starts on; -1 none
+    std::string error;              // empty: made
+};
+PadAudio render_pad(EngineHost& host, unsigned track, unsigned pad, const PadSound& sound, uint64_t cloud_hold, uint64_t most,
+                    float most_tail, const std::function<bool()>& keep_going = {});
+
 // The frames of a pass at the model rate, as render_print() counts a pass at the device's (for PrintRecord::pass).
 uint32_t model_frames_of(uint64_t device_frames, float rate);
 

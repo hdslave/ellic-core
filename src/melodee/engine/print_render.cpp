@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Kerem Kilic (Ellic Studio)
 #include "melodee/engine/print_render.h"
+#include "melodee/engine/pad_flatten.h"
+#include "melodee/engine/voice_tap.h"
 #include <algorithm>
 #include <cmath>
 
@@ -9,6 +11,9 @@ namespace melodee {
 namespace {
 constexpr float ring_silence = 0.000316f; // -70 dB: a Ring print's tail is over once it stays below this
 constexpr float ring_quiet_seconds = 0.2f; // for this long
+// A flatten's tail: over once quiet this long, as a kit pad's chain lane waits before it goes (SamplerEngine's
+// lane_quiet_seconds), so an echo's gaps between repeats do not end it.
+constexpr float flatten_quiet_seconds = 1.5f;
 
 void drain(EngineHost& host) {
     const ProjectPack* pack = nullptr;
@@ -20,6 +25,94 @@ void drain(EngineHost& host) {
 
 uint32_t model_frames_of(uint64_t device_frames, float rate) {
     return uint32_t(std::llround(double(device_frames) * dsp::model_rate / std::max(1.0f, rate)));
+}
+
+PadAudio render_pad(EngineHost& host, unsigned track, unsigned pad, const PadSound& sound, uint64_t cloud_hold, uint64_t most,
+                    float most_tail, const std::function<bool()>& keep_going) {
+    PadAudio a;
+    const float rate = dsp::sample_rate();
+    const unsigned B = EngineHost::block, t = track % track_count, k = pad % sampler_pads;
+    const bool gate = sound.play == PadPlay::Gate;
+    const bool looping = sound.loop && !sound.cloud;          // kept as a loop
+    const bool endless = sound.cloud && sound.loop && !gate;  // a one shot's looping cloud: cut at cloud_hold
+    const bool cloud_held = sound.cloud && gate;              // Note On's cloud: let go at cloud_hold
+    host.set_print_tap(t, false);
+    host.watch_taps(int(t));
+    std::vector<int32_t> out(B * 2);
+    const uint16_t key = uint16_t(sampler_first_note + k);
+    host.send({Command::Type::NoteOn, uint8_t(t), 0, key, 127});
+    const uint64_t quiet_frames = uint64_t(flatten_quiet_seconds * rate), tail_most = uint64_t(std::max(0.0f, most_tail) * rate);
+    uint64_t played = 0, latency = 0, loud_until = 0, gone_at = 0, end = 0;
+    bool planned = false, released = false, started = false, gone = false;
+    int64_t followed = -1;            // the voice whose turns are counted (a layered pad's first)
+    std::array<uint64_t, 3> turns {}; // where it went round its loop (voice time: frames since the hit)
+    unsigned turned = 0;
+    auto release = [&] {
+        if (released) return;
+        host.send({Command::Type::NoteOff, uint8_t(t), 0, key});
+        released = true;
+    };
+    while (true) {
+        if (keep_going && !keep_going()) { a.error = "stopped"; break; }
+        host.render(out.data(), B, 1.0f);
+        drain(host);
+        if (dsp::sample_rate() != rate) { a.error = "the sample rate changed"; break; }
+        if (!planned) { latency = host.engine_latency(t); planned = true; } // the first block has the hit in place
+        const uint64_t now = played + B;
+        // Its voices as the block left them (voice time; what is kept runs `latency` behind the voices).
+        TrackTaps taps;
+        bool sounding = false;
+        if (host.taps(taps))
+            for (unsigned v = taps.count; v-- > 0;) { // oldest first
+                const VoiceTap& tap = taps.voice[v];
+                if (tap.pad != int16_t(k) || (tap.flags & tap::Choked)) continue;
+                sounding = true;
+                if (!looping) continue;
+                if (followed < 0) followed = int64_t(tap.serial);
+                if (int64_t(tap.serial) != followed || !(tap.flags & tap::Wrapped) || turned >= turns.size()) continue;
+                // Frames of the file since it went round, over how fast it reads them: how far back in the block.
+                const double into = tap.step < 0 ? double(tap.to) - double(tap.at) : double(tap.at) - double(tap.loop_at);
+                const double back = std::clamp(into / std::max(1e-9, double(std::fabs(tap.step))), 0.0, double(B));
+                turns[turned++] = now - uint64_t(std::llround(back));
+            }
+        started |= sounding || loud_until > 0; // heard counts too: a hit shorter than a block is over before any tap
+        if (started && !sounding && !gone) { gone = true; gone_at = now; }
+        if (looping && turned == turns.size() && !end) { end = turns[2]; a.loop_at = int64_t(turns[1]); }
+        if (endless && !end && now >= cloud_hold) end = std::max<uint64_t>(cloud_hold, 1);
+        if (gate && (gone || (cloud_held && now >= cloud_hold))) release(); // played through: let go
+        const float* l = host.print_left();
+        const float* r = host.print_right();
+        for (unsigned f = 0; f < B; ++f) {
+            if (played + f < latency) continue;
+            a.left.push_back(l[f] * flatten_gain); a.right.push_back(r[f] * flatten_gain);
+            if (std::fabs(l[f]) >= ring_silence || std::fabs(r[f]) >= ring_silence) loud_until = a.left.size();
+        }
+        played = now;
+        const uint64_t kept = a.left.size();
+        if (end) { if (kept >= end) break; continue; }
+        if (looping || endless) { // through only at its end
+            if (gone) { a.error = "it stopped before its loop came round"; break; }
+            if (now > most) { a.error = "too long"; break; }
+            continue;
+        }
+        if (gone && kept >= gone_at && (kept - std::max(loud_until, gone_at) >= quiet_frames || kept - gone_at >= tail_most)) break;
+        if (!gone && now > most) { a.error = "too long"; break; }
+        if (!started && now > uint64_t(rate)) { a.error = "it did not play"; break; } // no voice a second after the hit
+    }
+    host.send({Command::Type::AllNotesOff, uint8_t(t)});
+    host.watch_taps(-1);
+    if (!a.error.empty()) return a;
+    size_t keep = end ? size_t(end) : std::min(a.left.size(), size_t(std::max<uint64_t>(loud_until, 1)) + size_t(0.005f * rate));
+    keep = std::min(keep, a.left.size());
+    a.left.resize(keep); a.right.resize(keep);
+    if (!looping) { // a few milliseconds' fade, so it ends on silence (a loop's end runs on into its turn instead)
+        const size_t fade = std::min(keep, size_t(0.005f * rate));
+        for (size_t f = 0; f < fade; ++f) {
+            const float g = float(f) / float(std::max<size_t>(fade, 1));
+            a.left[keep - 1 - f] *= g; a.right[keep - 1 - f] *= g;
+        }
+    }
+    return a;
 }
 
 PrintAudio render_print(EngineHost& host, unsigned track, uint32_t ticks, PrintTap tap, PrintTail tail, const std::function<bool()>& keep_going,

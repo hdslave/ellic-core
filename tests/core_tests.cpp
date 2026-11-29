@@ -46,6 +46,7 @@
 #include "melodee/engine/engine_host.h"
 #include "melodee/engine/print_player.h"
 #include "melodee/engine/print_render.h"
+#include "melodee/engine/pad_flatten.h"
 #include "melodee/model/print.h"
 #include "melodee/engine/plugin_engine.h"
 #include "melodee/engine/punch.h"
@@ -5835,7 +5836,16 @@ void note_pitches() {
     kit.levels = true;
     const int note = int(sampler_first_note) + 18;
     CHECK(levels_key(kit, 60, false) == note && levels_key(kit, 72, false) == pad_note(note, 12) && levels_key(kit, 20, false) == pad_note(note, -40));
+    // Issue 43: an instrument keeps the pad's Semi on the keys, as its pads under Scale, Tune and Chords: key 60 the
+    // pad as they play it (and no sample's note); only Zones, whose pads play its keys, plays it at real pitch.
+    for (auto kind : {LevelsKind::Scale, LevelsKind::Tune, LevelsKind::Velocity, LevelsKind::Filter, LevelsKind::Chords}) {
+        kit.levels_kind = uint8_t(kind);
+        CHECK(levels_key(kit, 60, true) == note && levels_key(kit, 63, true) == pad_note(note, 3) && levels_key(kit, 60, true, 5) == note);
+        CHECK(levels_key_semitones(kit, 48, true) == -12);
+    }
+    kit.levels_kind = uint8_t(LevelsKind::Zones);
     CHECK(levels_key(kit, 63, true) == note && levels_key(kit, 60, true) == pad_note(note, -3)); // an instrument at real pitch
+    CHECK(levels_key_semitones(kit, 63, true) == 0 && levels_key_semitones(kit, 60, false) == 0); // a single sample: Zones is Scale
     CHECK(levels_key(kit, 128, false) == -1);
     kit.arp = true;
     CHECK(levels_key(kit, 60, false) == -1);
@@ -9282,6 +9292,163 @@ void pad_sends_freeze() {
     CHECK(most > 0.05f && diff < 1e-3f);
 }
 
+// Flatten (engine/pad_flatten.h): a kit pad rendered once at velocity 127 and laid back on itself as a plain pad of
+// the new sample sounds as it did, its level and pan still live; a loop keeps going round from its second turn.
+void pad_flatten() {
+    { // What is baked and what stays.
+        Track kit;
+        load_sound(kit, EngineKind::Sampler, 0);
+        PadSound was;
+        was.sample = 0; was.pitch = 3; was.level = 80; was.pan = -20; was.sends = {10, 0, 0, 0}; was.out = 2; was.group = 2;
+        was.link = 3; was.offset = 5; was.velocity_sense = 40; was.colour = 0x123456; was.mono = false;
+        was.attack = 10; was.decay = 40; was.decay_from_start = true; was.filter = PadFilter::Lpf2; was.cutoff = 60;
+        was.layers[0].sample = 1; was.gain = 300; was.reverse = true; was.cloud = true; was.start = 100; was.end = 4000;
+        was.own_tempo = 900; was.warp = warp_seq; was.beats = 4;
+        const PadSound now = flattened_pad(kit, was, 7, false, 0, 1200);
+        CHECK(now.sample == 7 && now.level == 80 && now.pan == -20 && now.sends[0] == 10 && now.out == 2 && now.group == 2 && now.link == 3
+              && now.offset == 5 && now.velocity_sense == 40 && now.colour == 0x123456 && !now.mono);
+        CHECK(now.pitch == 0 && now.attack == 0 && now.decay == 100 && !now.decay_from_start && now.filter == PadFilter::Off && !now.layered()
+              && now.gain == 0 && !now.reverse && !now.cloud && now.start == 0 && now.end == 0 && !now.loop);
+        CHECK(now.warp == warp_seq && now.beats == 0 && now.own_tempo == 1200); // Warp's Seq goes on from the tempo it was made at
+        PadSound plain = was;
+        plain.warp = 150; // 150 %: half again as long, so its tempo two thirds
+        CHECK(flattened_pad(kit, plain, 7, false, 0, 1200).warp == warp_off && flattened_pad(kit, plain, 7, false, 0, 1200).own_tempo == 600);
+        plain.warp = warp_off; plain.own_tempo = 0;
+        CHECK(flattened_pad(kit, plain, 7, false, 0, 1200).own_tempo == 0);
+        PadSound looped = was;
+        looped.loop = true; looped.loop_xfade = 30;
+        const PadSound turned = flattened_pad(kit, looped, 7, true, 22050, 1200);
+        CHECK(turned.loop && !turned.loop_lock && turned.loop_start == 22050 && turned.loop_point() == 22050 && turned.loop_xfade == 30);
+        CHECK(flatten_bakes(PadParam::Pitch, was) && flatten_bakes(PadParam::FilterCutoff, was) && flatten_bakes(PadParam::CloudSize, was)
+              && flatten_bakes(PadParam::Release, was));
+        CHECK(!flatten_bakes(PadParam::Level, was) && !flatten_bakes(PadParam::Pan, was) && !flatten_bakes(PadParam::SendB, was)
+              && !flatten_bakes(PadParam::Offset, was) && !flatten_bakes(PadParam::VelocitySense, was));
+        PadSound gated = was;
+        gated.play = PadPlay::Gate; gated.release = 70;
+        CHECK(!flatten_bakes(PadParam::Release, gated) && flattened_pad(kit, gated, 7, false, 0, 1200).release == 70
+              && flattened_pad(kit, gated, 7, false, 0, 1200).play == PadPlay::Gate);
+        std::array<Pattern, pattern_count> patterns {};
+        auto point = [](uint32_t tick, PadParam p, uint8_t pad, int16_t value, uint32_t hold = 0) {
+            MotionPoint m;
+            m.tick = tick; m.param = uint8_t(motion_pad_param(p)); m.pad = pad; m.value = value; m.hold = hold;
+            return m;
+        };
+        patterns[0].motion = {point(0, PadParam::Pitch, 4, 5), point(0, PadParam::Level, 4, 90), point(0, PadParam::Pitch, 5, 2)};
+        patterns[3].motion = {point(96, PadParam::FilterCutoff, 4, 30, 48)}; // a lock goes too
+        CHECK(drop_flattened_lanes(patterns, 4, was) == 2 && patterns[0].motion.size() == 2 && patterns[3].motion.empty());
+        CHECK(patterns[0].motion[0].param == motion_pad_param(PadParam::Level) && patterns[0].motion[1].pad == 5);
+    }
+    const float rate = dsp::sample_rate();
+    auto tone = tone_sample(220);
+    // Pad `pad` of `project`'s kit hit once at velocity 127, the kit's engine heard for `frames`.
+    auto hear = [&](const Project& project, const std::array<const SampleData*, 2>& slots, unsigned pad, size_t frames) {
+        auto bank = std::make_unique<PatternBank>();
+        EngineHost host;
+        host.load(project, *bank);
+        for (unsigned n = 0; n < slots.size(); ++n) if (slots[n]) CHECK(host.offer_sample(n, slots[n]));
+        host.set_print_tap(0, false);
+        std::vector<int32_t> o(256);
+        host.render(o.data(), 128, 1); // the offers taken
+        host.send({Command::Type::NoteOn, 0, 0, uint16_t(sampler_first_note + pad), 127});
+        std::vector<float> l, r;
+        while (l.size() < frames) {
+            host.render(o.data(), 128, 1);
+            l.insert(l.end(), host.print_left(), host.print_left() + 128);
+            r.insert(r.end(), host.print_right(), host.print_right() + 128);
+        }
+        return std::make_pair(l, r);
+    };
+    // Its flatten: rendered by a print host as the shell's job does, then the pad as flattened_pad() leaves it.
+    auto flatten = [&](const Project& project, unsigned pad, PadAudio& made) {
+        auto p = std::make_unique<Project>(project);
+        auto b = std::make_unique<PatternBank>();
+        put(b->at[0][0], 0, uint8_t(sampler_first_note + 1), 100); // another pad's note: not played
+        flatten_project(*p, *b, 0, pad);
+        CHECK(!p->tracks[0].pads[1].used() && b->at[0][0].events.empty() && p->tracks[0].pads[pad].level == 100 && p->tracks[0].pads[pad].pan == 0);
+        auto printer = std::make_unique<EngineHost>(EngineHost::Lean {2});
+        printer->load(*p, *b);
+        CHECK(printer->offer_sample(0, &tone));
+        std::vector<int32_t> o(256);
+        printer->render(o.data(), 128, 1); // the offer taken
+        made = render_pad(*printer, 0, pad, p->tracks[0].pads[pad], 0, uint64_t(rate * 30), flatten_most_tail);
+        CHECK(made.error.empty() && !made.left.empty());
+        auto data = std::make_unique<SampleData>();
+        adopt(*data, made.left, made.right, unsigned(std::lround(rate)));
+        return data;
+    };
+    // The flattened pad heard against the old one: the same, but for its first 5 ms, where its attack eases the
+    // sample in again (as any pad's does, Attack at 0 too: a few frames, and the render has that ease already).
+    auto same_after_attack = [&](const std::pair<std::vector<float>, std::vector<float>>& before,
+                                 const std::pair<std::vector<float>, std::vector<float>>& after, size_t frames) {
+        const size_t eased = size_t(rate * 0.005f);
+        float most = 0, diff = 0, early = 0;
+        for (size_t f = 0; f < frames; ++f) {
+            const float d = std::max(std::fabs(before.first[f] - after.first[f]), std::fabs(before.second[f] - after.second[f]));
+            most = std::max(most, std::fabs(before.first[f]));
+            (f < eased ? early : diff) = std::max(f < eased ? early : diff, d);
+        }
+        return most > 0.05f && diff < 2e-3f && early < 2e-2f;
+    };
+    { // A one shot tuned, enveloped and filtered, with a layer, at 80 and left of centre: the same once flattened.
+        auto project = std::make_unique<Project>();
+        tone_kit(*project, 0);
+        project->tempo = 1200;
+        auto& pad = project->tracks[0].pads[0];
+        pad.pitch = 3; pad.fine = 20; pad.level = 80; pad.pan = -20; pad.attack = 6; pad.decay = 30; pad.decay_from_start = true;
+        pad.filter = PadFilter::Lpf2; pad.cutoff = 55; pad.resonance = 20; pad.filter_amount = 40; pad.end = 30000;
+        pad.layers[0].sample = 0; pad.layers[0].start = 1000; pad.layers[0].pitch = 7; pad.layers[0].gain = -600;
+        const auto before = hear(*project, {&tone, nullptr}, 0, size_t(rate * 2));
+        PadAudio made;
+        auto flat = flatten(*project, 0, made);
+        CHECK(made.loop_at < 0 && made.left.size() < size_t(rate * 1.5f)); // its quiet end cut off
+        auto after_project = std::make_unique<Project>(*project);
+        auto& kit = after_project->tracks[0];
+        kit.pads[0] = flattened_pad(kit, pad, 1, false, 0, project->tempo);
+        after_project->samples.edit(1) = project->samples[0];
+        after_project->samples.edit(1).frames = model_frames_of(made.left.size(), rate);
+        const auto after = hear(*after_project, {&tone, flat.get()}, 0, size_t(rate * 2));
+        CHECK(same_after_attack(before, after, before.first.size()));
+    }
+    { // Its own chain (an echo), its tail kept: at 0 dB centred it is the same to the bit, whatever the effect.
+        auto project = std::make_unique<Project>();
+        tone_kit(*project, 0);
+        auto& pad = project->tracks[0].pads[2];
+        pad.end = 4410; pad.decay = 20; pad.decay_from_start = true;
+        project->tracks[0].pad_fx.at[2].slots[0] = EffectSlot {uint8_t(EffectKind::Echo), false, {60, 50, 30, 60, 0, 0}};
+        const auto before = hear(*project, {&tone, nullptr}, 2, size_t(rate * 3));
+        PadAudio made;
+        auto flat = flatten(*project, 2, made);
+        CHECK(made.left.size() > size_t(rate * 0.5f)); // the echoes are in it
+        auto after_project = std::make_unique<Project>(*project);
+        auto& kit = after_project->tracks[0];
+        kit.pads[2] = flattened_pad(kit, pad, 1, false, 0, project->tempo);
+        kit.pad_fx.at[2] = Chain {};
+        kit.pad_fx.at[2].size = pad_slots;
+        after_project->samples.edit(1) = project->samples[0];
+        after_project->samples.edit(1).frames = model_frames_of(made.left.size(), rate);
+        const auto after = hear(*after_project, {&tone, flat.get()}, 2, size_t(rate * 3));
+        CHECK(same_after_attack(before, after, std::min(made.left.size(), before.first.size())));
+    }
+    { // A loop: the first pass and two turns, the second turn kept as the loop; round it again, as the pad went on.
+        auto project = std::make_unique<Project>();
+        tone_kit(*project, 0);
+        auto& pad = project->tracks[0].pads[3];
+        pad.end = 11025; pad.loop = true; pad.loop_lock = false; pad.loop_start = 4410; // a quarter second, round from 0.1 s
+        const auto before = hear(*project, {&tone, nullptr}, 3, size_t(rate * 2));
+        PadAudio made;
+        auto flat = flatten(*project, 3, made);
+        const double span = (11025 - 4410) * rate / 44100.0, first = 11025 * rate / 44100.0;
+        CHECK(made.loop_at >= 0 && std::fabs(double(made.loop_at) - (first + span)) <= 2 && std::fabs(double(made.left.size()) - (first + 2 * span)) <= 2);
+        auto after_project = std::make_unique<Project>(*project);
+        auto& kit = after_project->tracks[0];
+        kit.pads[3] = flattened_pad(kit, pad, 1, true, model_frames_of(uint64_t(made.loop_at), rate), project->tempo);
+        after_project->samples.edit(1) = project->samples[0];
+        after_project->samples.edit(1).frames = model_frames_of(made.left.size(), rate);
+        const auto after = hear(*after_project, {&tone, flat.get()}, 3, size_t(rate * 2));
+        CHECK(same_after_attack(before, after, before.first.size())); // round and round, past where the render stopped
+    }
+}
+
 // Pads sent to submixes (MPC 3's pad output): pad 3 into submix 3 leaves the kit's stem and plays in the submix's, at
 // the kit's level; soloing submix 3 keeps the kit heard; USB out's submix rows carry it; PSUB keeps it.
 void pad_outputs() {
@@ -10983,6 +11150,7 @@ int main() {
     pad_sends_freeze();
     std::thread(ring_echo_paths).join();
     std::thread(ring_pad_send).join(); // a print host installs its private effect clock on its thread
+    pad_flatten();
     plugin_macros();
     capture_p5();
     prints_f2a();
