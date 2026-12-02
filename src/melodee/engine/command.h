@@ -183,7 +183,10 @@ struct Command {
         TrackDirection,
         // The sample browser's preview level moved: track, value = level 0..127 (100 as the file is). The audition
         // sounding now glides there; the next one takes the level its own Audition carries (pad.level).
-        AuditionLevel
+        AuditionLevel,
+        // value 1: Audio Recall's ring keeps the mix as Resample takes it, whatever the source (an audio track's input
+        // monitored meanwhile is in it through Monitor); 0: the source, as the meter and takes hear it.
+        RecallMix
 
     };
     enum SubPart : uint16_t { SubLevel, SubPan, SubMute, SubSolo, SubSend0 }; // SubMix's index; SubSend0 + bus

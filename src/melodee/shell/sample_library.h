@@ -189,12 +189,14 @@ public:
     void service(Hardware& hardware);
 
     // MIDI thread (parity phase 6, shell/sample_capture.cpp). Audio Recall:
-    // the ring's last 25 s (from the first sound) into slot `slot`, as
+    // the ring's last stretch (cut as `options` say) into slot `slot`, as
     // Samples/Recorded/RECALL n.wav. A render of the mix the engine host is
     // about to play: into slot `slot` (Resample, Samples/Recorded/RESAMPLE
     // n.wav), or straight into Melodee/Mixdowns/<name>.wav on the card (the
     // song). `frames`: how long it should run, to make room up front.
     bool recall(unsigned slot, const RecallOptions& options) { return recalls.push({uint16_t(slot), options}); }
+    // MIDI thread: Settings' Recall length, in seconds; the service thread makes the ring for it (keep_recall()).
+    void recall_length(uint32_t seconds) { recall_seconds.store(seconds, std::memory_order_relaxed); }
     // Roadmap P4: a mixdown's file as 32-bit float (bits 32) or integer PCM (24, 16: dithered); stems beside it (each
     // track and bus the engine host's StemRing takes, as Melodee/Stems/<name>/NN <stem>.wav, the mix as Mix.wav), and
     // its pad stems (StemRing::pads()): pad stem n as Melodee/Stems/<name>/<pad_paths[n]>.wav, the kit's pads in a
@@ -208,6 +210,10 @@ public:
         std::array<std::array<char, 24>, StemRing::stem_count> stem_names {};
         std::array<std::array<char, 72>, StemRing::pad_most> pad_paths {};
         std::array<uint8_t, StemRing::pad_most> pad_tracks {}; // each pad stem's track (its delay: StemRing::pad_delay)
+        // A mixdown into a file of the app's own (the stock app's Export, sample-purist's Purist): its whole path (a file
+        // there replaced), `lead` silent frames first, integer PCM not dithered. Empty: Melodee/Mixdowns' free name.
+        char path[240] {};
+        uint32_t lead = 0;
     };
     bool render(const Render& job) { return renders.push(job); }
     StemRing* stem_ring(); // MIDI thread: made the first time stems are wanted, kept after
@@ -428,6 +434,9 @@ private:
     SpscQueue<4, RecallJob> recalls;
     SpscQueue<4, Render> renders;
     void save_recall(const RecallJob& job);
+    std::atomic<uint32_t> recall_seconds {RecallRing::default_seconds};
+    uint32_t recall_refused = 0; // a length memory had no room for (told once), 0 none
+    void keep_recall();
     void drain_render();
     // Stems: the job asked for, the one running, and what came of the last (under `lock`).
     SpscQueue<2, StemsRequest> stems_wanted;

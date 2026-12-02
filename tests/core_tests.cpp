@@ -30,6 +30,9 @@
 #include "melodee/engine/sf2.h"
 #include "melodee/engine/dspreset.h"
 #include "melodee/shell/stem_writer.h"
+#include "melodee/shell/xpj_document.h"
+#include "melodee/shell/mpc_project_save.h"
+#include "melodee/shell/xpj_upgrade.h"
 #include "melodee/shell/expansion_install.h"
 #include "melodee/engine/stream_pager.h"
 #include "melodee/shell/sample_cache.h"
@@ -51,6 +54,11 @@
 #include "melodee/engine/plugin_engine.h"
 #include "melodee/engine/punch.h"
 #include "melodee/engine/pad_fx_info.h"
+#include "melodee/engine/stock_knob_fx.h"
+#include "melodee/engine/flex_shapes.h"
+#include "melodee/engine/stock_pad.h"
+#include "melodee/engine/stock_comp.h"
+#include "melodee/shell/mpc_effect_state.h"
 #include "melodee/model/mod_matrix.h"
 #include "melodee/engine/arp.h"
 #include "melodee/model/note_edits.h"
@@ -62,6 +70,7 @@
 #include "melodee/model/smf.h"
 #include "melodee/model/lane_value.h"
 #include "melodee/model/scales.h"
+#include "melodee/model/stock_song.h"
 #include "melodee/shell/capture_ring.h"
 #include "melodee/shell/record_place.h"
 #include "melodee/engine/voice_tap.h"
@@ -676,6 +685,252 @@ void motion() {
         return energy;
     };
     CHECK(level(true) * 20 < level(false));
+
+    // Ramps (points set by hand on Motion): a straight line to the lane's next point before the pattern's end, locks
+    // aside; the last holds. Moved and taken out by hand, kept by files.
+    Pattern r;
+    r.length = 16 * sixteenth_ticks;
+    auto ramp = [](unsigned sixteenth, unsigned param, int value) { auto m = point(sixteenth, param, value); m.ramp = true; return m; };
+    CHECK(r.write_motion(ramp(0, a, 0)) && r.write_motion(point(2, a, 50, 0, 6)) && r.write_motion(ramp(4, a, 100)));
+    CHECK(r.write_motion(point(2, b, 7)) && r.write_motion(ramp(8, a, 20)));
+    CHECK(r.ramp_end(0) == 3 && r.ramp_end(3) == 4 && r.ramp_end(4) == r.motion.size() && r.ramp_end(1) == r.motion.size() && r.ramp_end(2) == r.motion.size());
+    CHECK(r.lane_value(0, a, 0, -1) == 0 && r.lane_value(2 * sixteenth_ticks, a, 0, -1) == 50 && r.lane_value(4 * sixteenth_ticks, a, 0, -1) == 100);
+    CHECK(r.lane_value(sixteenth_ticks, a, 0, -1) == 25 && r.lane_value(6 * sixteenth_ticks, a, 0, -1) == 60);
+    CHECK(r.lane_value(15 * sixteenth_ticks, a, 0, -1) == 20 && r.lane_value(5, b, 0, -1) == -1);
+    CHECK(Pattern::ramp_value(ramp(0, a, 0), point(1, a, 3), 1) == 0 && Pattern::ramp_value(ramp(0, a, 10), point(1, a, 0), sixteenth_ticks / 2) == 5);
+    CHECK(!r.move_point(4 * sixteenth_ticks, 2 * sixteenth_ticks, a, 0) && !r.move_point(4 * sixteenth_ticks, r.length + 1, a, 0));
+    CHECK(r.move_point(4 * sixteenth_ticks, 12 * sixteenth_ticks, a, 0) && r.point_at(12 * sixteenth_ticks, a, 0)->ramp);
+    CHECK(!r.point_at(4 * sixteenth_ticks, a, 0) && r.lane_value(4 * sixteenth_ticks, a, 0, -1) == 10); // 0 to 20 over 8 sixteenths
+    CHECK(!r.erase_point(2 * sixteenth_ticks, a, 0) && r.erase_point(8 * sixteenth_ticks, a, 0)); // not the lock
+    CHECK(r.lane_value(6 * sixteenth_ticks, a, 0, -1) == 50 && r.lane_value(15 * sixteenth_ticks, a, 0, -1) == 100);
+    r.write_motion(point(14, a, 1)); // a recorded point holds; a ramp into one goes there
+    CHECK(r.ramp_end(r.motion_lower(14 * sixteenth_ticks)) == r.motion.size() && r.lane_value(13 * sixteenth_ticks, a, 0, -1) == 50);
+    { // Planned for the audio thread (played_pattern()): each point's ramp end and the lanes set from the start, as
+      // worked out afresh; how many lanes ramp at once (an edit keeps it under motion_ramps_at_once)
+        auto planned = played_pattern(r, speed_normal);
+        CHECK(planned.ramp_plan.planned && !r.ramp_plan.planned && planned == r); // the plan is not part of the pattern
+        for (size_t n = 0; n < planned.motion.size(); ++n) CHECK(planned.planned_ramp_end(n) == r.ramp_end(n));
+        CHECK(planned.ramp_plan.leads.empty()); // its first point is on tick 0
+        Pattern none;
+        none.write_motion(point(3, a, 5));
+        none.plan_ramps();
+        CHECK(none.ramp_plan.planned && none.ramp_plan.ends.empty() && none.planned_ramp_end(0) == none.motion.size());
+        Pattern wide;
+        wide.length = 16 * sixteenth_ticks;
+        for (unsigned k = 0; k < 20; ++k) { // twenty lanes in a line over the same bars: more than the engine once kept
+            CHECK(wide.write_motion(ramp(2, k, 0)) && wide.write_motion(ramp(10, k, 100)));
+        }
+        CHECK(wide.write_motion(ramp(12, 30, 0)) && wide.write_motion(point(14, 30, 9))); // after the others end
+        CHECK(wide.ramps_at_once() == 20 && motion_ramps_at_once >= 20);
+        auto wide_ends = wide.ramp_ends();
+        for (size_t n = 0; n < wide.motion.size(); ++n) CHECK(wide_ends[n] == wide.ramp_end(n));
+        wide.plan_ramps();
+        CHECK(wide.ramp_plan.leads.size() == 21 && wide.planned_ramp_end(0) == wide.motion_lower(10 * sixteenth_ticks));
+    }
+    { // a planned copy: lane_value() reads the plan and says what the pattern says; any edit drops the plan
+        auto planned = played_pattern(r, speed_normal);
+        CHECK(planned.ramps_planned());
+        for (uint32_t tick = 0; tick <= r.length; tick += 7) CHECK(planned.lane_value(tick, a, 0, -1) == r.lane_value(tick, a, 0, -1));
+        Pattern edited = planned;
+        CHECK(edited.write_motion(ramp(13, a, 3)) && !edited.ramps_planned());
+        Pattern pushed = planned;
+        pushed.motion.push_back(ramp(15, b, 3)); // past the Pattern's own calls: the plan no longer counts its points
+        CHECK(!pushed.ramps_planned());
+        Pattern erased = planned;
+        CHECK(erased.erase_point(0, a, 0) && !erased.ramps_planned());
+        CHECK(Pattern::ramp_value(0, 10, 24, 0, 12) == 5 && Pattern::ramp_value(ramp(0, a, 10), point(1, a, 0), sixteenth_ticks / 2) == 5);
+    }
+    { // every point's ramp end in one pass, as ramp_end() works it out point by point
+        auto same = [](const Pattern& p) {
+            auto ends = p.ramp_ends();
+            if (ends.size() != p.motion.size()) return false;
+            for (size_t n = 0; n < ends.size(); ++n) if (ends[n] != p.ramp_end(n)) return false;
+            return true;
+        };
+        Pattern beyond = r; // a point past the end: no ramp goes there
+        beyond.write_motion(ramp(17, a, 99)); beyond.write_motion(ramp(20, b, 1));
+        CHECK(same(r) && same(beyond) && same(Pattern {}));
+    }
+    Pattern lead; // before the first point: its value when set by hand, else the track's own
+    lead.length = 16 * sixteenth_ticks;
+    CHECK(lead.write_motion(point(4, a, 40)) && lead.lane_value(0, a, 0, -1) == -1 && lead.first_point(a, 0)->value == 40);
+    CHECK(lead.write_motion(ramp(4, a, 40)) && lead.lane_value(0, a, 0, -1) == 40 && lead.lane_value(3 * sixteenth_ticks, a, 0, -1) == 40);
+    CHECK(lead.write_motion(point(2, a, 9, 0, 6)) && lead.lane_value(0, a, 0, -1) == 40 && !lead.first_point(b, 0));
+    Pattern end; // a point on the end itself: the line goes there as the pattern comes round; it is never played
+    end.length = 16 * sixteenth_ticks;
+    CHECK(end.write_motion(ramp(8, a, 0)) && end.write_motion(ramp(16, a, 80)));
+    CHECK(end.ramp_end(0) == 1 && end.lane_value(12 * sixteenth_ticks, a, 0, -1) == 40 && end.lane_value(15 * sixteenth_ticks, a, 0, -1) == 70);
+    CHECK(end.move_point(16 * sixteenth_ticks, 12 * sixteenth_ticks, a, 0) && end.move_point(12 * sixteenth_ticks, end.length, a, 0));
+    CHECK(!end.move_point(end.length, end.length + 1, a, 0));
+    { // A recorded point on the end (a knob turned across the bar line, a pattern shortened after recording) stays
+      // hidden past it, as before ramps: no line ends there, doubling and double speed do not bring it in, and a
+      // recorded point is not moved onto the end. Only a ramp sits on the end.
+        Pattern hidden;
+        hidden.length = 16 * sixteenth_ticks;
+        CHECK(hidden.write_motion(ramp(8, a, 0)) && hidden.write_motion(point(16, a, 80)));
+        CHECK(!hidden.motion[1].within(hidden.length) && hidden.ramp_end(0) == hidden.motion.size());
+        CHECK(hidden.ramp_ends()[0] == hidden.motion.size() && hidden.lane_value(15 * sixteenth_ticks, a, 0, -1) == 0);
+        CHECK(!hidden.move_point(8 * sixteenth_ticks, hidden.length, a, 0) || hidden.point_at(hidden.length, a, 0)->ramp);
+        Pattern held = hidden; // a recorded point before it: it does not move onto the end
+        CHECK(held.write_motion(point(4, a, 9)) && !held.move_point(4 * sixteenth_ticks, held.length, a, 0));
+        for (bool copy : {false, true}) {
+            Pattern twice = hidden;
+            CHECK(double_pattern(twice, 128 * 384, copy) && !twice.point_at(16 * sixteenth_ticks, a, 0) && !twice.point_at(32 * sixteenth_ticks, a, 0));
+        }
+        Pattern faster = hidden;
+        scale_pattern(faster, false); // double speed: the ramp to a quarter of the way, nothing in the middle
+        CHECK(faster.point_at(4 * sixteenth_ticks, a, 0) && !faster.point_at(8 * sixteenth_ticks, a, 0) && faster.motion.size() == 1);
+        auto quick = speed_pattern(hidden, 3);
+        CHECK(quick.motion.size() == 1 && !quick.point_at(quick.length, a, 0));
+    }
+    {
+        Pattern only; // the end point alone: set by hand, the lane holds it from the start
+        only.length = end.length;
+        CHECK(only.write_motion(ramp(16, a, 33)) && only.lane_value(0, a, 0, -1) == 33);
+        Pattern locked = end; // a lock on tick 0 is copied to the old end: doubling leaves it there (the end point gives way)
+        CHECK(locked.write_motion(point(0, a, 7, 0, 6)));
+        CHECK(double_pattern(locked, 128 * 384) && locked.lock_at(16 * sixteenth_ticks, a, 0) && !locked.point_at(16 * sixteenth_ticks, a, 0));
+        CHECK(locked.lock_at(16 * sixteenth_ticks, a, 0)->value == 7 && locked.point_at(32 * sixteenth_ticks, a, 0));
+        auto twice = end; // doubled with a copy: the first half still reaches it, and so does the new end
+        CHECK(double_pattern(twice, 128 * 384) && twice.point_at(16 * sixteenth_ticks, a, 0) && twice.point_at(32 * sixteenth_ticks, a, 0));
+        CHECK(twice.lane_value(15 * sixteenth_ticks, a, 0, -1) == 70 && twice.lane_value(31 * sixteenth_ticks, a, 0, -1) == 70);
+        auto quick = speed_pattern(end, 3); // another speed: the end stays the end
+        CHECK(quick.point_at(quick.length, a, 0) && quick.point_at(quick.length, a, 0)->value == 80);
+        auto faster = end;
+        scale_pattern(faster, false); // double speed: the end comes in to the middle
+        CHECK(faster.point_at(8 * sixteenth_ticks, a, 0) && faster.point_at(4 * sixteenth_ticks, a, 0));
+    }
+    {
+        auto project = std::make_unique<Project>();
+        auto bank = std::make_unique<PatternBank>();
+        bank->at[2][5] = r;
+        auto& mixed = bank->at[2][6]; // a mixer strip's lane (MOTS) among the others (MOTK): the ramps stay on their points
+        mixed.length = r.length;
+        CHECK(mixed.write_motion(ramp(1, a, 10)) && mixed.write_motion(ramp(2, motion_strip_base, 20)) && mixed.write_motion(point(3, a, 30)));
+        CHECK(mixed.write_motion(ramp(4, motion_strip_base, 40)) && mixed.write_motion(ramp(5, a, 50)) && mixed.write_motion(point(6, motion_strip_base, 60)));
+        auto copy = std::make_unique<Project>();
+        auto copy_bank = std::make_unique<PatternBank>();
+        CHECK(load_project(save_project(*project, *bank), *copy, *copy_bank).empty());
+        CHECK(copy_bank->at[2][5].motion == r.motion && copy_bank->at[2][6].motion == mixed.motion);
+    }
+
+    // Played: a ramp from silence up to full makes more sound than the same points holding, less than none at all.
+    auto ramped = [](int how) { // 0: no motion; 1: points that hold; 2: the first a ramp
+        auto project = std::make_unique<Project>();
+        auto bank = std::make_unique<PatternBank>();
+        tone_kit(*project, 0);
+        for (unsigned s = 0; s < 16; ++s) put(bank->at[0][0], s, uint8_t(sampler_first_note), 100);
+        if (how) {
+            auto first = point(0, sampler::Level, 0);
+            first.ramp = how == 2;
+            bank->at[0][0].write_motion(first);
+            bank->at[0][0].write_motion(point(4, sampler::Level, 127));
+        }
+        EngineHost host;
+        host.load(*project, *bank);
+        auto tone = tone_sample();
+        CHECK(host.offer_sample(0, &tone));
+        host.send({Command::Type::Play});
+        std::vector<int32_t> out(256);
+        double energy = 0;
+        for (unsigned n = 0; n < 160; ++n) { // to about step 3, inside the ramp
+            host.render(out.data(), 128, 1);
+            for (auto v : out) energy += double(v / 2147483648.0f) * (v / 2147483648.0f);
+        }
+        return energy;
+    };
+    double none = ramped(0), held = ramped(1), line = ramped(2);
+    CHECK(held * 4 < line && line < none);
+
+    { // A pattern changed part-way (a song clip changed while it plays, entered at its second bar): the last pattern's
+      // ramp stops moving the lane, which goes where the new pattern has it (here the track's own value).
+        auto project = std::make_unique<Project>();
+        auto bank = std::make_unique<PatternBank>();
+        load_sound(project->tracks[0], EngineKind::Midi, 0);
+        auto& t = project->tracks[0];
+        t.params[midi_track::Port] = midi_track::UsbC; t.params[midi_track::Channel] = 1;
+        t.params[midi_track::CcNumber1] = 74; t.params[midi_track::Cc1] = 7;
+        const uint32_t bar = project->bar_ticks();
+        auto& lined = bank->at[0][0];
+        lined.length = 2 * bar;
+        MotionPoint from; from.param = uint8_t(midi_track::Cc1); from.value = 0; from.ramp = true;
+        MotionPoint to = from; to.tick = lined.length; to.value = 120; // a line over both bars, to a point on the end
+        CHECK(lined.write_motion(from) && lined.write_motion(to));
+        bank->at[0][1].length = 2 * bar; // no motion
+        project->song.place({0, 0, 0, 2, false});
+        EngineHost host;
+        host.load(*project, *bank);
+        host.set_audio_format(44100, 384);
+        host.send({Command::Type::Play, 0, 0, 0, 1}); // the song
+        std::vector<int32_t> out(256);
+        std::vector<int> before, after;
+        auto run = [&](unsigned blocks, std::vector<int>& into) {
+            for (unsigned b = 0; b < blocks; ++b) {
+                host.render(out.data(), 128, 1);
+                MidiOutEvent e;
+                while (host.take_midi(e)) if (e.kind == MidiOutEvent::Kind::Control && e.a == 74) into.push_back(e.b);
+            }
+        };
+        run(600, before); // most of bar 1 (88200 frames a bar at 120 BPM): the line climbing
+        CHECK(before.size() > 10 && before.back() > 20 && before.back() < 60);
+        host.send([] { Command c {Command::Type::SongClip}; c.index = 0; c.clip = {0, 1, 0, 2, false}; return c; }());
+        run(250, after); // into bar 2: pattern 1 from its second bar
+        auto seven = std::find(after.begin(), after.end(), 7);
+        CHECK(seven != after.end()); // back to the track's own value
+        for (auto v = seven; v != after.end(); ++v) CHECK(*v == 7); // and no line moving it after
+    }
+}
+// Seq Record's pressure lane (model/strip.h motion_pressure): a held note's pressure plays back on its key at its
+// point's tick, on a MIDI track out as its PRESSURE says (poly, channel, or not at all).
+void pressure_lane() {
+    auto project = std::make_unique<Project>();
+    auto bank = std::make_unique<PatternBank>();
+    load_sound(project->tracks[0], EngineKind::Midi, 0);
+    auto& t = project->tracks[0];
+    t.params[midi_track::Port] = midi_track::UsbC; t.params[midi_track::Channel] = 3;
+    t.params[midi_track::PressureOut] = midi_track::PressurePoly;
+    auto& p = bank->at[0][0];
+    p.length = project->bar_ticks();
+    Event note; note.key = 60; note.length = ticks_per_quarter;
+    CHECK(p.add(note));
+    auto point = [](uint32_t tick, int value) {
+        MotionPoint m; m.tick = tick; m.param = uint8_t(motion_pressure); m.pad = 60; m.value = int16_t(value); return m;
+    };
+    CHECK(p.write_motion(point(ticks_per_quarter / 4, 90)) && p.write_motion(point(ticks_per_quarter, 0)));
+    CHECK(lane_own(*project, 0, motion_pressure, 60) == 0);
+    EngineHost host;
+    host.load(*project, *bank);
+    host.set_audio_format(44100, 384);
+    host.send({Command::Type::Play, 0, 0, 0, 0});
+    std::vector<int32_t> out(256);
+    std::vector<MidiOutEvent> got;
+    auto run = [&](unsigned blocks) {
+        for (unsigned b = 0; b < blocks; ++b) {
+            host.render(out.data(), 128, 1);
+            MidiOutEvent e;
+            while (host.take_midi(e)) got.push_back(e);
+        }
+    };
+    using K = MidiOutEvent::Kind;
+    auto all = [&](K kind) { std::vector<MidiOutEvent> v; for (const auto& e : got) if (e.kind == kind) v.push_back(e); return v; };
+    run(680); // most of a bar at 120 BPM (88200 frames), the next pass's note not yet
+    auto on = all(K::NoteOn), poly = all(K::PolyPressure);
+    CHECK(on.size() == 1 && poly.size() == 2 && all(K::ChannelPressure).empty());
+    if (on.size() == 1 && poly.size() == 2) {
+        CHECK(poly[0].a == 60 && poly[0].b == 90 && poly[0].channel == 3 && poly[1].a == 60 && poly[1].b == 0);
+        const int64_t quarter = 22050, early = int64_t(poly[0].frame) - int64_t(on[0].frame) - quarter / 4;
+        CHECK(early > -130 && early < 130); // a sixteenth after the note, as recorded
+        CHECK(std::llabs(int64_t(poly[1].frame) - int64_t(on[0].frame) - quarter) < 130);
+    }
+    got.clear();
+    host.send({Command::Type::Param, 0, 0, uint16_t(midi_track::PressureOut), int16_t(midi_track::PressureChannel)});
+    run(690); // the next pass: the track's channel pressure
+    auto channel = all(K::ChannelPressure);
+    CHECK(all(K::PolyPressure).empty() && channel.size() == 2 && !channel.empty() && channel[0].b == 90);
+    got.clear();
+    host.send({Command::Type::Param, 0, 0, uint16_t(midi_track::PressureOut), int16_t(midi_track::PressureOff)});
+    run(690);
+    CHECK(all(K::PolyPressure).empty() && all(K::ChannelPressure).empty() && all(K::NoteOn).size() == 1);
 }
 // Freeze plan F3: an audio track's take lives in its pattern (a pattern with one is not empty) and goes through a
 // file with the track's settings; a take on a track that is not an audio track is dropped.
@@ -827,6 +1082,41 @@ void arrange() {
         host.send(change);
         for (unsigned n = 0; n < 700; ++n) host.render(block.data(), 128, 1); // 102400 frames: bar 2, tick 618 of it
         CHECK(host.song_bar() == 1 && host.pattern_of(0) == 1 && host.position_of(0) >= 3840 + 610 && host.position_of(0) <= 3840 + 625);
+    }
+    // Issue 85: a clip cut short (pattern 1 is two bars, its clip one) lets go of its kit's one-shot where it ends,
+    // whatever comes after it: another clip, nothing (the song's end). One that ends where its pattern comes round
+    // (pattern 3, one bar) rings on into the next clip, unless that one is muted. A bar is a second at 240 BPM; the
+    // one-second tone starts half way through bar 1, so it would sound through the first half of bar 2.
+    {
+        auto ring = [](std::vector<Clip> clips) {
+            auto project = std::make_unique<Project>();
+            auto bank = std::make_unique<PatternBank>();
+            tone_kit(*project, 0);
+            project->tracks[0].pads[0].play = PadPlay::OneShot; // to the sample's end, whatever the note's length
+            project->tempo = 2400;
+            bank->at[0][0].length = 2 * project->bar_ticks();
+            put(bank->at[0][0], 8, uint8_t(sampler_first_note), 100);
+            put(bank->at[0][2], 8, uint8_t(sampler_first_note), 100);
+            for (const auto& c : clips) project->song.place(c);
+            auto host = std::make_unique<EngineHost>();
+            host->load(*project, *bank);
+            auto tone = tone_sample();
+            CHECK(host->offer_sample(0, &tone));
+            host->send({Command::Type::Play, 0, 0, 0, 1});
+            std::vector<int32_t> block(256);
+            for (unsigned n = 0; n < 362; ++n) host->render(block.data(), 128, 1); // bar 2 and 50 ms (its release)
+            float peak = 0;
+            for (unsigned n = 0; n < 86; ++n) { // the next 250 ms
+                host->render(block.data(), 128, 1);
+                for (auto v : block) peak = std::max(peak, std::fabs(v / 2147483648.0f));
+            }
+            return peak;
+        };
+        CHECK(ring({{0, 0, 0, 1, false}, {0, 1, 1, 1, false}}) < 0.002f);  // cut short, another clip after it
+        CHECK(ring({{0, 0, 0, 1, false}}) < 0.002f);                       // cut short, the song's end
+        CHECK(ring({{0, 2, 0, 1, false}, {0, 1, 1, 1, false}}) > 0.05f);   // a whole pass: rings on
+        CHECK(ring({{0, 2, 0, 1, false}, {0, 1, 1, 1, true}}) < 0.002f);   // a muted clip after it
+        CHECK(ring({{0, 0, 0, 2, false}, {0, 1, 2, 1, false}}) > 0.05f);   // its clip plays on into bar 2: rings
     }
     // Patterns: a launch waits for the next bar; the position counts ticks (960 a quarter, 22.97 samples each at 120 BPM).
     {
@@ -3475,11 +3765,15 @@ void xpm_writer() {
     }
 }
 
-// Melodee's own card folders the MPC's browsers leave out (model/card_folders.h): Cache and Crashes in Melodee/ only.
+// Melodee's own card folders the MPC's browsers leave out (model/card_folders.h): Cache and Crashes in Melodee/ only,
+// or in the folder an app names (Purist/).
 void card_folders() {
     CHECK(melodee_own_folder("/media/card/Melodee/Cache") && melodee_own_folder("/media/card/Melodee/Crashes"));
     CHECK(!melodee_own_folder("/media/card/Melodee/Plugins") && !melodee_own_folder("/media/card/Samples/Cache")
           && !melodee_own_folder("/media/card/Melodee/Projects/Crashes"));
+    CHECK(melodee_own_folder("/media/card/Purist/Cache", "Purist") && melodee_own_folder("/media/card/Purist/Crashes", "Purist"));
+    CHECK(!melodee_own_folder("/media/card/Melodee/Cache", "Purist") && !melodee_own_folder("/media/card/Purist/Cache")
+          && !melodee_own_folder("/media/card/Purist/Samples", "Purist"));
 }
 
 // The auto sampler's files and the sheet's TIME: a sound the same on both sides (within a 24-bit step) goes into a
@@ -6200,6 +6494,36 @@ void audio_quality() {
         for (size_t k = 22051; k < l.size(); ++k)
             if (l[k - 1] < 0 && l[k] >= 0) { double t = double(k - 1) + l[k - 1] / (l[k - 1] - l[k]); if (first < 0) first = t; last = t; ++rises; }
         CHECK(rises > 1 && std::fabs((rises - 1) / ((last - first) / 44100) - 441) < 0.5); // it played 445.45 Hz
+    }
+    // The stock app's steps (model/sampler.h StockValue) as heard: Classic at the top Cutoff step with no Reso or
+    // Depth (every pad of a stock project) unfiltered; Melodee's own Classic at 100 filters as before; Volume's step at
+    // the stock app's law.
+    {
+        SampleData high = sine(44100, 16000, 0.5f);
+        SamplerEngine::Table table {};
+        table[0] = &high;
+        auto heard = [&](const PadSound& pad) {
+            SamplerEngine e;
+            e.set_samples(&table);
+            e.set_pad(0, pad);
+            e.note_on(int(sampler_first_note), 127);
+            std::vector<float> l;
+            play(e, l, 8820);
+            float most = 0;
+            for (size_t k = 4410; k < l.size(); ++k) most = std::max(most, std::fabs(l[k]));
+            return most;
+        };
+        PadSound open; open.sample = 0;
+        PadSound classic = open; classic.filter = PadFilter::Classic; classic.cutoff = 100;
+        PadSound stock = classic; set_stock_step(stock, StockValue::Cutoff, 127);
+        const float plain = heard(open);
+        CHECK(plain > 0.1f && heard(stock) == plain && heard(classic) < plain * 0.97f); // 0.65 dB off at 16 kHz
+        set_stock_step(stock, StockValue::Cutoff, 126); // a step down: the filter's
+        CHECK(heard(stock) < plain * 0.97f);
+        set_stock_step(stock, StockValue::Cutoff, 127); set_stock_step(stock, StockValue::Resonance, 1);
+        CHECK(heard(stock) != plain);
+        PadSound half = open; set_stock_step(half, StockValue::Volume, 50); // -6.04 dB
+        CHECK(std::fabs(heard(half) / plain - stock_volume_gain(50)) < 0.01f);
     }
     // A full kit: the 33rd voice fades the oldest out (a choke's fade), never cuts it dead.
     {
@@ -9510,6 +9834,33 @@ void pad_flatten() {
         const auto after = hear(*after_project, {&tone, flat.get()}, 0, size_t(rate * 2));
         CHECK(same_after_attack(before, after, before.first.size()));
     }
+    { // The stock app's Resample Pad (sample-purist FINDINGS "Chop, Normalize and Flatten"): the pad's volume and pan
+      // kept in the render, the tail asked after its sound (to the block), and the pad back at the stock app's values.
+        auto project = std::make_unique<Project>();
+        tone_kit(*project, 0);
+        auto& pad = project->tracks[0].pads[0];
+        pad.end = 4410; pad.level = 80; pad.pan = -20; pad.pitch = 12; pad.filter = PadFilter::Lpf2; pad.cutoff = 55; pad.decay = 70;
+        auto p = std::make_unique<Project>(*project);
+        auto b = std::make_unique<PatternBank>();
+        flatten_project(*p, *b, 0, 0, true);
+        CHECK(p->tracks[0].pads[0].level == 80 && p->tracks[0].pads[0].pan == -20);
+        auto printer = std::make_unique<EngineHost>(EngineHost::Lean {2});
+        printer->load(*p, *b);
+        CHECK(printer->offer_sample(0, &tone));
+        std::vector<int32_t> o(256);
+        printer->render(o.data(), 128, 1); // the offer taken
+        const auto tail = int64_t(rate * 0.5f);
+        const PadAudio made = render_pad(*printer, 0, 0, p->tracks[0].pads[0], 0, uint64_t(rate * 30), flatten_most_tail, {}, 1.0f, tail);
+        const size_t played = size_t(2205.0 * rate / 44100); // an octave up: half as long
+        CHECK(made.error.empty() && made.loop_at < 0);
+        CHECK(made.left.size() >= played + size_t(tail) && made.left.size() <= played + size_t(tail) + 4 * EngineHost::block);
+        float late = 0;
+        for (size_t f = played + 4 * EngineHost::block; f < made.left.size(); ++f) late = std::max(late, std::fabs(made.left[f]));
+        CHECK(late < 1e-4f); // the tail kept silent as it is, not cut off
+        const PadSound back = stock_flattened_pad(pad, 1);
+        CHECK(back.sample == 1 && back.end == 0 && back.pitch == 0 && back.level == 100 && back.pan == 0 && back.filter == PadFilter::Classic
+              && back.steps[size_t(StockValue::Cutoff)] == 127 && back.cutoff == 100 && back.attack == 0 && back.filter_attack == 0 && back.decay == 70);
+    }
     { // Its own chain (an echo), its tail kept: at 0 dB centred it is the same to the bit, whatever the effect.
         auto project = std::make_unique<Project>();
         tone_kit(*project, 0);
@@ -10186,6 +10537,1017 @@ void track_names() {
 // Issue 24: slice hits, kit notes played on Chop while Seq Record ran (Event::slice). Each plays a slice of its pad's
 // sample's chop as the chop is now, the kit keeping no pad for it: in the pattern, the file, the sampler, the host's
 // sequencer and its chop table, and laid on free pads for the MPC 3 export (model/slice_hits.h).
+// An MPC project's text kept whole (shell/xpj_document.h): written back byte for byte in the MPC's layout, numbers
+// keeping their text, a number set spelled as the MPC spells one.
+// A project read from an MPC Sample project written back into its own text (shell/mpc_project_save.h): what changed,
+// where it came from; muted notes, notes of pads with no note and everything untouched stay as the file had them.
+// A new project (the MPC's blank): a WAV file put on an empty pad and notes in a pattern with no sequence yet are
+// written in the MPC's own shape (shell/mpc_project_save.h).
+void mpc_project_save_new_parts() {
+    using namespace melodee::xpj;
+    const std::string text =
+        "ACVS\n1.4.0.8\nSerialisableProjectData\njson\nLinux\n"
+        "{\"data\": {\"masterTempo\": 128.0, \"samples\": [], \"tracks\": ["
+        "{\"name\": \"Drum 001\", \"program\": {\"type\": 0, \"drum\": {\"instruments\": [{\"triggerMode\": 0, \"layersv\": ["
+        "{\"active\": true, \"sampleName\": \"\", \"sampleFile\": \"\", \"sliceInfo\": {\"Start\": 0, \"End\": 0, \"LoopStart\": 0}}]},"
+        "{\"triggerMode\": 0, \"layersv\": [{\"active\": true, \"sampleName\": \"\", \"sampleFile\": \"\", \"sliceInfo\": {\"Start\": 0, \"End\": 0, \"LoopStart\": 0}}]}]}, \"samples\": []}},"
+        "{\"name\": \"Submix 1\", \"program\": {\"type\": 8, \"samples\": []}}],"
+        "\"sequences\": [{\"key\": 5, \"value\": {\"name\": \"Sequence 06\"}}, {\"key\": 0, \"value\": {\"name\": \"Sequence 01\"}}]}}";
+    Document d;
+    CHECK(parse(text, d).empty());
+    auto before = std::make_unique<Project>();
+    auto patterns = std::make_unique<PatternBank>();
+    before->tempo = 1280;
+    before->tracks[0].engine = EngineKind::Sampler;
+    MpcProjectMap map;
+    map.tracks[0].json = 0; map.tracks[0].kit = true; map.tracks[0].name = "Drum 001";
+    map.tracks[0].note[1] = 36;
+    map.sequence[5] = 0; map.sequence[0] = 1;
+    auto after = std::make_unique<Project>(*before);
+    auto after_patterns = std::make_unique<PatternBank>(*patterns);
+    std::snprintf(after->samples.edit(3).path, sizeof(SampleRef::path), "%s", "/media/card/Samples/Kick 1.wav");
+    after->tracks[0].pads[1].sample = 3;
+    Event e;
+    e.tick = 960; e.length = 240; e.key = uint8_t(sampler_first_note + 1); e.velocity = 127;
+    after_patterns->at[0][2].events.push_back(e);
+    after_patterns->at[0][2].length = 7680;
+    MpcSave report;
+    save_into_mpc_project(d, map, *before, *patterns, *after, *after_patterns, report, [](const std::string&) { return 22050u; });
+    CHECK(report.left_out == 0 && report.sequences == 1 && report.copy.size() == 1);
+    CHECK(report.copy[0].from == "/media/card/Samples/Kick 1.wav" && report.copy[0].name == "Kick 1.wav");
+    Value* data = d.root.find("data");
+    Value* layer = &data->find("tracks")->items[0].find("program")->find("drum")->find("instruments")->items[1].find("layersv")->items[0];
+    CHECK(layer->find("sampleName")->text == "Kick 1" && layer->find("sampleFile")->text == "Kick 1.wav");
+    CHECK(layer->find("sliceInfo")->find("End")->text == "22049"); // a whole sample: its last frame
+    CHECK(data->find("samples")->items.size() == 1 && data->find("samples")->items[0].find("path")->text == "Kick 1.wav");
+    // The track's program lists it too, as the stock app writes both; the other track's program does not.
+    const Value* program_list = data->find("tracks")->items[0].find("program")->find("samples");
+    CHECK(program_list->items.size() == 1 && program_list->items[0].find("name")->text == "Kick 1");
+    CHECK(data->find("tracks")->items[1].find("program")->find("samples")->items.empty());
+    CHECK(map.tracks[0].pad[1].instrument == 1 && map.tracks[0].pad[1].layer == 0);
+    // The sequence: between 5 and 0, by key, highest first, a clip for each track; the map follows.
+    const auto& sequences = data->find("sequences")->items;
+    CHECK(sequences.size() == 3 && sequences[1].find("key")->text == "2" && map.sequence[2] == 1 && map.sequence[0] == 2);
+    const Value* v = sequences[1].find("value");
+    CHECK(v->find("name")->text == "Sequence 03" && v->find("bpm")->text == "128.0" && v->find("lengthBars")->text == "2");
+    CHECK(v->find("lengthPulses")->text == "7680");
+    const auto& clips = v->find("trackClipMaps")->items[0].items;
+    CHECK(clips.size() == 2 && clips[0].find("key")->text == "Drum 001" && clips[1].find("key")->text == "Submix 1");
+    CHECK(clips[0].find("value")->find("eventList")->find("quantisation")->find("pulses")->text == "240");
+    const auto& events = clips[0].find("value")->find("eventList")->find("events")->items;
+    CHECK(events.size() == 1 && events[0].find("time")->text == "960" && events[0].find("note")->find("note")->text == "36");
+    const std::string written = write(d);
+    Document again;
+    CHECK(parse(written, again).empty() && write(again) == written);
+}
+
+// Empty kit pads load at the defaults whether or not a pad of their track has a sample (the rule for files from before
+// parity phase 4 is for pads with a sample): a save and a load never change them, so a project read from an MPC
+// Sample project and saved into it again shows no change on its empty pads (left out, as pads with nothing in the file).
+void empty_pads_round_trip() {
+    using namespace melodee::xpj;
+    const PadSound fresh;
+    auto p = std::make_unique<Project>();
+    auto bank = std::make_unique<PatternBank>();
+    p->tracks[0].engine = EngineKind::Sampler;
+    auto once = std::make_unique<Project>();
+    auto once_bank = std::make_unique<PatternBank>();
+    CHECK(load_project(save_project(*p, *bank), *once, *once_bank).empty());
+    CHECK(once->tracks[0].pads[5].mono == fresh.mono && once->tracks[0].pads[5].decay_from_start == fresh.decay_from_start);
+    std::snprintf(once->samples.edit(0).path, sizeof(SampleRef::path), "%s", "/media/card/a.wav");
+    once->tracks[0].pads[0].sample = 0;
+    auto twice = std::make_unique<Project>();
+    auto twice_bank = std::make_unique<PatternBank>();
+    CHECK(load_project(save_project(*once, *once_bank), *twice, *twice_bank).empty());
+    for (unsigned n = 1; n < sampler_pads; ++n)
+        CHECK(twice->tracks[0].pads[n].mono == once->tracks[0].pads[n].mono && twice->tracks[0].pads[n].decay_from_start == once->tracks[0].pads[n].decay_from_start);
+    // Saved into an MPC project: only the pad given a sample counts, none of the 127 empty ones.
+    const std::string text =
+        "ACVS\n1.4.0.8\nSerialisableProjectData\njson\nLinux\n"
+        "{\"data\": {\"samples\": [], \"tracks\": [{\"name\": \"Drum 001\", \"program\": {\"type\": 0, \"drum\": {\"instruments\": ["
+        "{\"layersv\": [{\"active\": true, \"sampleName\": \"\", \"sampleFile\": \"\", \"sliceInfo\": {\"Start\": 0, \"End\": 0, \"LoopStart\": 0}}]}]}, \"samples\": []}}]}}";
+    Document d;
+    CHECK(parse(text, d).empty());
+    MpcProjectMap map;
+    map.tracks[0].json = 0; map.tracks[0].kit = true; map.tracks[0].name = "Drum 001";
+    MpcSave report;
+    save_into_mpc_project(d, map, *once, *once_bank, *twice, *twice_bank, report);
+    CHECK(report.left_out == 0);
+}
+
+// The stock app's names for samples put on pads (FINDINGS, project data folders): its own name, or numbered when a
+// file of that name is there; uppercase extensions listed as ".wav"; a sample no layer uses leaves both lists; RESOLVE
+// for samples not found empties their layers and lists.
+void mpc_project_save_sample_names() {
+    using namespace melodee::xpj;
+    CHECK(mpc_sample_name("PT Tone", {}) == "PT Tone");
+    CHECK(mpc_sample_name("PT Tone", [](const std::string& n) { return n == "PT Tone"; }) == "PT Tone001");
+    CHECK(mpc_sample_name("PT Tone", [](const std::string& n) { return n == "PT Tone" || n == "PT Tone001"; }) == "PT Tone002");
+    CHECK(mpc_sample_name("PT Tone", [](const std::string& n) { return n != "PT Tone002"; }) == "PT Tone002");
+    CHECK(mpc_sample_name("Sample 006001", [](const std::string& n) { return n == "Sample 006001"; }) == "Sample 006001001");
+    CHECK(mpc_sample_name("x", [](const std::string&) { return true; }).empty());
+    const std::string text =
+        "ACVS\n1.4.0.8\nSerialisableProjectData\njson\nLinux\n"
+        "{\"data\": {\"samples\": [{\"name\": \"Old\", \"path\": \"Old.wav\"}, {\"name\": \"Kept\", \"path\": \"Kept.wav\"}], \"tracks\": ["
+        "{\"name\": \"Drum 001\", \"program\": {\"type\": 0, \"drum\": {\"instruments\": ["
+        "{\"layersv\": [{\"active\": true, \"sampleName\": \"Old\", \"sampleFile\": \"Old.WAV\", \"sliceInfo\": {\"Start\": 0, \"End\": 9, \"LoopStart\": 0}}]},"
+        "{\"layersv\": [{\"active\": true, \"sampleName\": \"Kept\", \"sampleFile\": \"Kept.wav\", \"sliceInfo\": {\"Start\": 0, \"End\": 9, \"LoopStart\": 0}}]},"
+        "{\"layersv\": [{\"active\": true, \"sampleName\": \"Kept\", \"sampleFile\": \"Kept.wav\", \"sliceInfo\": {\"Start\": 0, \"End\": 9, \"LoopStart\": 0}}]}]},"
+        "\"samples\": [{\"name\": \"Kept\", \"path\": \"Kept.wav\"}, {\"name\": \"Old\", \"path\": \"Old.wav\"}]}}]}}";
+    Document d;
+    CHECK(parse(text, d).empty());
+    CHECK((mpc_layer_files(d) == std::vector<std::string> {"Old.WAV", "Kept.wav"}));
+    auto before = std::make_unique<Project>();
+    auto patterns = std::make_unique<PatternBank>();
+    before->tracks[0].engine = EngineKind::Sampler;
+    std::snprintf(before->samples.edit(0).path, sizeof(SampleRef::path), "%s", "/data/TempProjects/Temp-Project_[ProjectData]/Old.WAV");
+    std::snprintf(before->samples.edit(1).path, sizeof(SampleRef::path), "%s", "/data/TempProjects/Temp-Project_[ProjectData]/Kept.wav");
+    for (unsigned n = 0; n < 3; ++n) before->tracks[0].pads[n].sample = n ? 1 : 0;
+    MpcProjectMap map;
+    map.tracks[0].json = 0; map.tracks[0].kit = true; map.tracks[0].name = "Drum 001";
+    for (unsigned n = 0; n < 3; ++n) { map.tracks[0].pad[n].instrument = int16_t(n); map.tracks[0].pad[n].layer = 0; }
+    // A1 and A3 get the same file anew (a.wav from the card), named by the caller as the stock app names it.
+    auto after = std::make_unique<Project>(*before);
+    std::snprintf(after->samples.edit(2).path, sizeof(SampleRef::path), "%s", "/media/card/MPC-Sample/Samples/PT Tone.WAV");
+    after->tracks[0].pads[0].sample = 2;
+    after->tracks[0].pads[2].sample = 2;
+    after->tracks[0].pads[2].start = 4; // under Loop Lock (a pad's default): LoopStart the Start, as the stock app writes it
+    MpcSave report;
+    unsigned asked = 0;
+    save_into_mpc_project(d, map, *before, *patterns, *after, *patterns, report, [](const std::string&) { return 10u; },
+                          [&](const std::string& path) { ++asked; return path.find("PT Tone") != std::string::npos ? std::string("PT Tone001") : std::string(); });
+    CHECK(asked == 2 && report.left_out == 0);
+    CHECK(report.copy.size() == 1 && report.copy[0].from == "/media/card/MPC-Sample/Samples/PT Tone.WAV" && report.copy[0].name == "PT Tone001.wav");
+    Value* data = d.root.find("data");
+    const auto& instruments = data->find("tracks")->items[0].find("program")->find("drum")->find("instruments")->items;
+    CHECK(instruments[0].find("layersv")->items[0].find("sampleFile")->text == "PT Tone001.wav");
+    CHECK(instruments[0].find("layersv")->items[0].find("sampleName")->text == "PT Tone001");
+    CHECK(instruments[2].find("layersv")->items[0].find("sampleFile")->text == "PT Tone001.wav");
+    CHECK(instruments[2].find("layersv")->items[0].find("sliceInfo")->find("Start")->text == "4");
+    CHECK(instruments[2].find("layersv")->items[0].find("sliceInfo")->find("LoopStart")->text == "4");
+    // Old (its layer had "Old.WAV") is in no layer now: gone from both lists; Kept stays on A2; the new one once each.
+    auto paths = [](const Value* list) {
+        std::vector<std::string> out;
+        for (const auto& e : list->items) out.push_back(e.find("path")->text);
+        return out;
+    };
+    CHECK((paths(data->find("samples")) == std::vector<std::string> {"Kept.wav", "PT Tone001.wav"}));
+    CHECK((paths(data->find("tracks")->items[0].find("program")->find("samples")) == std::vector<std::string> {"Kept.wav", "PT Tone001.wav"}));
+    // RESOLVE: Kept.wav not found; its layer (A2's) keeps its slice but names nothing, and it leaves both lists.
+    CHECK(drop_mpc_samples(d, {"KEPT.wav"}) == 1);
+    CHECK(instruments[1].find("layersv")->items[0].find("sampleFile")->text.empty());
+    CHECK(instruments[1].find("layersv")->items[0].find("sampleName")->text.empty());
+    CHECK(instruments[1].find("layersv")->items[0].find("sliceInfo")->find("End")->text == "9");
+    CHECK((paths(data->find("samples")) == std::vector<std::string> {"PT Tone001.wav"}));
+    CHECK((mpc_layer_files(d) == std::vector<std::string> {"PT Tone001.wav"}));
+    CHECK(drop_mpc_samples(d, {}) == 0);
+}
+
+void mpc_project_save_changes() {
+    using namespace melodee::xpj;
+    const std::string text =
+        "ACVS\n1.4.0.8\nSerialisableProjectData\njson\nLinux\n"
+        "{\"data\": {\"masterTempoEnabled\": false, \"masterTempo\": 120.0, \"tracks\": [{\"name\": \"Kit\", \"program\": {"
+        "\"mixable\": {\"volume\": 0.7079457640647888, \"pan\": 0.5, \"mute\": false, \"solo\": false},"
+        "\"drum\": {\"instruments\": [{\"triggerMode\": 0, \"whichMuteGroup\": 1, \"monophonic\": true, \"coarseTune\": 0, \"fineTune\": 0,"
+        "\"loopLock\": true, \"mixable\": {\"volume\": 0.7079457640647888, \"pan\": 0.5},"
+        "\"synthSection\": {\"velocitySensitivity\": 1.0, \"ampEnvelope\": {\"Attack\": {\"value0\": 0.0}, \"Decay\": {\"value0\": 0.05000000074505806},"
+        "\"Sustain\": {\"value0\": 1.0}, \"Release\": {\"value0\": 0.0}, \"OneShot\": {\"value0\": true}, \"DecayFromEnd\": {\"value0\": true}},"
+        "\"filterData\": {\"value0\": {\"filterType\": 29, \"filterCutoff\": 1.0, \"filterResonance\": 0.0, \"filterEnvelopeAmount\": 0.0}},"
+        "\"filterEnvelope\": {\"Attack\": {\"value0\": 0.0}, \"Decay\": {\"value0\": 0.0}, \"Sustain\": {\"value0\": 0.0}, \"Release\": {\"value0\": 0.0}}},"
+        "\"layersv\": [{\"sampleFile\": \"a.wav\", \"coarseTune\": 0, \"fineTune\": 0, \"direction\": 0, \"loopMode\": 0,"
+        "\"layerLoopModeOverridesSliceLoopMode\": true, \"sliceInfo\": {\"Start\": 0, \"End\": 44100, \"LoopStart\": 0, \"LoopMode\": 0}}]}]}}}],"
+        "\"sequences\": [{\"key\": 0, \"value\": {\"name\": \"Seq A01\", \"bpm\": 120.0, \"lengthBars\": 1, \"loopEndBar\": 1, \"lengthPulses\": 3840,"
+        "\"loopEndPulses\": 3840, \"trackClipMaps\": [[{\"key\": \"Kit\", \"value\": {\"eventList\": {\"events\": ["
+        "{\"time\": 0, \"type\": 3, \"muted\": false, \"note\": {\"note\": 37, \"velocity\": 1.0, \"length\": 240, \"probability\": 100}},"
+        "{\"time\": 480, \"type\": 3, \"muted\": true, \"note\": {\"note\": 37, \"velocity\": 1.0, \"length\": 240, \"probability\": 100}},"
+        "{\"time\": 960, \"type\": 3, \"muted\": false, \"note\": {\"note\": 90, \"velocity\": 1.0, \"length\": 240, \"probability\": 100}}"
+        "]}}}]]}}]}}";
+    Document d;
+    CHECK(parse(text, d).empty());
+    const std::string untouched = write(d);
+    auto before = std::make_unique<Project>();
+    auto before_patterns = std::make_unique<PatternBank>();
+    before->tempo = 1200;
+    before->tracks[0].engine = EngineKind::Sampler;
+    before->tracks[0].pads[0].sample = 0;
+    before->tracks[0].pads[0].group = 1;
+    before_patterns->at[0][0].length = 3840;
+    Event first;
+    first.tick = 0; first.length = 240; first.key = uint8_t(sampler_first_note); first.velocity = 127;
+    before_patterns->at[0][0].events.push_back(first);
+    MpcProjectMap map;
+    map.tracks[0].json = 0; map.tracks[0].kit = true; map.tracks[0].name = "Kit";
+    map.tracks[0].pad[0].instrument = 0; map.tracks[0].pad[0].layer = 0;
+    map.tracks[0].note[0] = 37;
+    map.sequence[0] = 0;
+
+    // Nothing changed: not a byte.
+    MpcSave none;
+    save_into_mpc_project(d, map, *before, *before_patterns, *before, *before_patterns, none);
+    CHECK(write(d) == untouched && none.pads == 0 && none.patterns == 0 && none.left_out == 0);
+
+    auto after = std::make_unique<Project>(*before);
+    auto after_patterns = std::make_unique<PatternBank>(*before_patterns);
+    auto& pad = after->tracks[0].pads[0];
+    pad.level = 127; pad.play = PadPlay::Gate; pad.reverse = true; pad.group = 3; pad.attack = 50; pad.filter = PadFilter::Lpf4; pad.end = 22050;
+    pad.start = 1500; // under Loop Lock: LoopStart with it, as the stock app writes it
+    after->tempo = 900;
+    after->tracks[0].mix.pan = -50;
+    Event hit;
+    hit.tick = 1920; hit.length = 120; hit.key = uint8_t(sampler_first_note); hit.velocity = 64; hit.slice = 3;
+    after_patterns->at[0][0].events.push_back(hit);
+    after_patterns->at[0][0].length = 7680;
+    MpcSave saved;
+    save_into_mpc_project(d, map, *before, *before_patterns, *after, *after_patterns, saved);
+    CHECK(saved.pads == 1 && saved.tracks == 1 && saved.patterns == 1 && saved.tempos == 1 && saved.left_out == 0);
+    Value* data = d.root.find("data");
+    Value* instrument = &data->find("tracks")->items[0].find("program")->find("drum")->find("instruments")->items[0];
+    Value* synth = instrument->find("synthSection");
+    CHECK(instrument->find("triggerMode")->text == "2" && synth->find("ampEnvelope")->find("OneShot")->find("value0")->kind == Value::Kind::True);
+    CHECK(instrument->find("whichMuteGroup")->text == "3" && instrument->find("mixable")->find("volume")->number() > 0.99);
+    CHECK(synth->find("ampEnvelope")->find("Attack")->find("value0")->text == "0.5");
+    CHECK(synth->find("filterData")->find("value0")->find("filterType")->text == "3");
+    CHECK(synth->find("filterData")->find("value0")->find("filterCutoff")->text == "1.0");        // untouched
+    CHECK(synth->find("ampEnvelope")->find("Decay")->find("value0")->text == "0.05000000074505806"); // untouched
+    Value* layer = &instrument->find("layersv")->items[0];
+    CHECK(layer->find("direction")->text == "1" && layer->find("sliceInfo")->find("End")->text == "22050");
+    CHECK(layer->find("sliceInfo")->find("Start")->text == "1500" && layer->find("sliceInfo")->find("LoopStart")->text == "1500");
+    { // without Loop Lock a Start leaves LoopStart where it is
+        Document free_doc;
+        CHECK(parse(text, free_doc).empty());
+        auto unlocked = std::make_unique<Project>(*before);
+        unlocked->tracks[0].pads[0].loop_lock = false;
+        auto moved = std::make_unique<Project>(*unlocked);
+        moved->tracks[0].pads[0].start = 700;
+        MpcProjectMap free_map = map;
+        MpcSave free_save;
+        save_into_mpc_project(free_doc, free_map, *unlocked, *before_patterns, *moved, *before_patterns, free_save);
+        const Value& slice = *free_doc.root.find("data")->find("tracks")->items[0].find("program")->find("drum")->find("instruments")
+                                 ->items[0].find("layersv")->items[0].find("sliceInfo");
+        CHECK(slice.find("Start")->text == "700" && slice.find("LoopStart")->text == "0");
+    }
+    { // an end moved to the sample's end (0 in the model): the WAV file's last frame, as the stock app writes it, never 0
+        auto cut = std::make_unique<Project>(*before);
+        cut->tracks[0].pads[0].end = 30000;
+        auto whole = std::make_unique<Project>(*cut);
+        whole->tracks[0].pads[0].end = 0;
+        for (const bool known : {true, false}) {
+            Document end_doc;
+            CHECK(parse(text, end_doc).empty());
+            MpcProjectMap end_map = map;
+            MpcSave end_save;
+            save_into_mpc_project(end_doc, end_map, *cut, *before_patterns, *whole, *before_patterns, end_save,
+                                  known ? std::function<uint32_t(const std::string&)>([](const std::string&) { return 50000u; }) : nullptr);
+            const Value& slice = *end_doc.root.find("data")->find("tracks")->items[0].find("program")->find("drum")->find("instruments")
+                                     ->items[0].find("layersv")->items[0].find("sliceInfo");
+            CHECK(known ? slice.find("End")->text == "49999" && end_save.left_out == 0  // its last frame
+                        : slice.find("End")->text == "44100" && end_save.left_out == 1); // not known: the file's, counted
+        }
+    }
+    CHECK(data->find("masterTempo")->text == "90.0" && data->find("tracks")->items[0].find("program")->find("mixable")->find("pan")->text == "0.0");
+    Value* sequence = data->find("sequences")->items[0].find("value");
+    CHECK(sequence->find("lengthPulses")->text == "7680" && sequence->find("lengthBars")->text == "2" && sequence->find("loopEndBar")->text == "2");
+    const auto& events = sequence->find("trackClipMaps")->items[0].items[0].find("value")->find("eventList")->find("events")->items;
+    CHECK(events.size() == 4); // the first hit again, the muted note and the unmapped note kept, the slice hit added
+    CHECK(events[1].find("muted")->kind == Value::Kind::True && events[2].find("note")->find("note")->text == "90");
+    const Value* added = events[3].find("note");
+    CHECK(events[3].find("time")->text == "1920" && added->find("note")->text == "37" && added->find("length")->text == "120");
+    CHECK(added->find("modifierActiveState15")->kind == Value::Kind::True && added->find("modifierValue15")->number() == mpc_float(2 / 127.0));
+    CHECK(added->find("velocity")->number() == mpc_float(64 / 127.0) && events[3].find("type")->text == "3");
+    // A pad given another sample: counted, not written.
+    auto other = std::make_unique<Project>(*after);
+    other->tracks[0].pads[0].sample = 5;
+    MpcSave sample;
+    save_into_mpc_project(d, map, *after, *after_patterns, *other, *after_patterns, sample);
+    CHECK(sample.left_out == 1);
+}
+
+// What the stock MPC Sample 1.4.0.8 writes, seen on the MPC (sample-purist reference/session-1/FINDINGS.md, "Writer facts
+// and sequence order"): its eight filter types' numbers, Offset, Pad Link, Note On on a loop pad, 16 Levels Tune notes
+// and their floats, and a sequence made in a project with others: its place in the stock app's order and its shape.
+void mpc_project_save_stock_facts() {
+    using namespace melodee::xpj;
+    auto spelled = [](double value) { Value v; v.kind = Value::Kind::Number; v.text = "7"; v.set_number(value); return v.text; };
+    // Offset: 0, 1, 25, 50, 76 and 100 % as the stock app wrote them, every percent read back.
+    CHECK(mpc_offset_value(0) == 0 && mpc_offset_value(1) == -99 && mpc_offset_value(25) == -2499 && mpc_offset_value(50) == -4999);
+    CHECK(mpc_offset_value(76) == -7599 && mpc_offset_value(100) == -9999 && mpc_offset_value(130) == -9999);
+    for (unsigned percent = 0; percent <= 100; ++percent) CHECK(mpc_offset(mpc_offset_value(percent)) == percent);
+    CHECK(mpc_offset(0) == 0 && mpc_offset(250) == 0 && mpc_offset(-20000) == 100);
+    // Pad Link: A04 linked to 16 wrote 16, B04 (pad 19) linked to 5 wrote 21.
+    CHECK(mpc_link_value(3, 16) == 16 && mpc_link_value(19, 5) == 21 && mpc_link_value(19, 0) == 0 && mpc_link_value(19, 17) == 0);
+    CHECK(mpc_link(16, 3) == 16 && mpc_link(21, 19) == 5 && mpc_link(5, 19) == 0 && mpc_link(0, 0) == 0 && mpc_link(17, 0) == 0);
+    // 16 Levels Tune: the semitones as the stock app spelled them, a float's value; read back.
+    const std::pair<int, const char*> tunes[] {{-5, "0.4791666567325592"}, {-3, "0.48750001192092898"}, {0, "0.5"},
+                                               {9, "0.5375000238418579"}, {12, "0.550000011920929"}, {21, "0.5874999761581421"}};
+    for (const auto& [semitones, text] : tunes) CHECK(spelled(mpc_tune_modifier(semitones)) == text && mpc_tune_semitones(mpc_tune_modifier(semitones)) == semitones);
+    CHECK(spelled(mpc_float(100 / 127.0)) == "0.787401556968689" && spelled(mpc_float(1 / 127.0)) == "0.007874015718698502");
+
+    // A loop pad (A01: triggerMode 3, loopMode 1) and a pad a file from before 1.4 keeps as Note On (OneShot off).
+    auto instrument = [](int trigger, bool one_shot, int loop) {
+        return "{\"simultPlayTargets\": {\"value0\": 0, \"value1\": 0, \"value2\": 0, \"value3\": 0}, \"triggerMode\": " + std::to_string(trigger)
+             + ", \"synthSection\": {\"ampEnvelope\": {\"OneShot\": {\"value0\": " + (one_shot ? "true" : "false") + "}}, "
+               "\"filterData\": {\"value0\": {\"filterType\": 0}}}, \"layersv\": [{\"offset\": 0, \"loopMode\": " + std::to_string(loop)
+             + ", \"layerLoopModeOverridesSliceLoopMode\": true, \"sliceInfo\": {\"Start\": 0, \"End\": 100, \"LoopStart\": 0, \"LoopMode\": 1}}]}";
+    };
+    auto project_text = [&](const std::vector<int>& keys) {
+        std::string text = "ACVS\n1.4.0.8\nSerialisableProjectData\njson\nLinux\n{\"data\": {\"masterTempo\": 97.0, \"tracks\": ["
+                           "{\"name\": \"BoomBap Kit\", \"program\": {\"type\": 0, \"drum\": {\"instruments\": [" + instrument(3, true, 1) + ", "
+                         + instrument(0, false, 0) + "]}}}, {\"name\": \"Submix 1\", \"program\": {\"type\": 8}}, "
+                           "{\"name\": \"Outputs 1/2\", \"program\": {\"type\": 9}}], \"sequences\": [";
+        for (size_t n = 0; n < keys.size(); ++n)
+            text += (n ? ", " : "") + std::string("{\"key\": ") + std::to_string(keys[n]) + ", \"value\": {\"name\": \"Seq\", \"bpm\": 81.0, "
+                  "\"trackClipMaps\": [[{\"key\": \"BoomBap Kit\", \"value\": {\"eventList\": {\"events\": []}}}]]}}";
+        return text + "]}}";
+    };
+    auto setup = [](MpcProjectMap& map, Project& before, const std::vector<int>& keys) {
+        before.tempo = 970;
+        before.tracks[0].engine = EngineKind::Sampler;
+        before.tracks[0].pads[0].sample = 0; before.tracks[0].pads[0].loop = true;
+        before.tracks[0].pads[1].sample = 1; before.tracks[0].pads[1].play = PadPlay::Gate;
+        map.tracks[0].json = 0; map.tracks[0].kit = true; map.tracks[0].name = "BoomBap Kit";
+        map.tracks[0].note[0] = 37; map.tracks[0].note[1] = 36;
+        for (unsigned n = 0; n < 2; ++n) { map.tracks[0].pad[n].instrument = int16_t(n); map.tracks[0].pad[n].layer = 0; }
+        map.sequence.fill(-1);
+        for (size_t n = 0; n < keys.size(); ++n) map.sequence[size_t(keys[n])] = int16_t(n);
+    };
+    auto keys_of = [](const Document& d) {
+        std::vector<int> keys;
+        for (const auto& s : d.root.find("data")->find("sequences")->items) keys.push_back(int(s.find("key")->integer()));
+        return keys;
+    };
+    {
+        Document d;
+        CHECK(parse(project_text({0}), d).empty());
+        MpcProjectMap map;
+        auto before = std::make_unique<Project>();
+        auto patterns = std::make_unique<PatternBank>();
+        setup(map, *before, {0});
+        patterns->at[0][0].length = 3840;
+        auto after = std::make_unique<Project>(*before);
+        auto after_patterns = std::make_unique<PatternBank>(*patterns);
+        PadSound& a01 = after->tracks[0].pads[0];
+        a01.play = PadPlay::Gate; a01.offset = 50; a01.link = 16; a01.filter = PadFilter::Lpf2;
+        after->tracks[0].pads[1].play = PadPlay::OneShot; after->tracks[0].pads[1].filter = PadFilter::Hpf2;
+        Event tuned;
+        tuned.tick = 96; tuned.length = 24; tuned.key = uint8_t(sampler_first_note); tuned.velocity = 100; tuned.pitch = 9;
+        Event sliced = tuned;
+        sliced.tick = 192; sliced.pitch = -5; sliced.slice = 2;
+        after_patterns->at[0][0].events = {tuned, sliced};
+        MpcSave report;
+        save_into_mpc_project(d, map, *before, *patterns, *after, *after_patterns, report);
+        CHECK(report.left_out == 0 && report.pads == 2 && report.patterns == 1);
+        const auto& pads = d.root.find("data")->find("tracks")->items[0].find("program")->find("drum")->find("instruments")->items;
+        // A loop pad given Note On: triggerMode 2, its loopMode on, OneShot left on; Offset and Pad Link where stock writes them.
+        CHECK(pads[0].find("triggerMode")->text == "2" && pads[0].find("layersv")->items[0].find("loopMode")->text == "1");
+        CHECK(pads[0].find("synthSection")->find("ampEnvelope")->find("OneShot")->find("value0")->kind == Value::Kind::True);
+        CHECK(pads[0].find("layersv")->items[0].find("offset")->text == "-4999");
+        CHECK(pads[0].find("simultPlayTargets")->find("value0")->text == "16" && pads[0].find("simultPlayTargets")->find("value1")->text == "0");
+        CHECK(pads[0].find("synthSection")->find("filterData")->find("value0")->find("filterType")->text == "2");
+        // The older file's Note On pad made a one shot: triggerMode 0 and OneShot back on, so it does not read as Note On.
+        CHECK(pads[1].find("triggerMode")->text == "0" && pads[1].find("synthSection")->find("ampEnvelope")->find("OneShot")->find("value0")->kind == Value::Kind::True);
+        CHECK(pads[1].find("synthSection")->find("filterData")->find("value0")->find("filterType")->text == "7");
+        // 16 Levels Tune notes: Tuning (coarse) on, the semitones and the velocity as the stock app's floats.
+        const auto& events = d.root.find("data")->find("sequences")->items[0].find("value")->find("trackClipMaps")->items[0].items[0]
+                                 .find("value")->find("eventList")->find("events")->items;
+        CHECK(events.size() == 2);
+        const Value* n0 = events[0].find("note");
+        CHECK(n0->find("modifierActiveState0")->kind == Value::Kind::True && n0->find("modifierValue0")->text == "0.5375000238418579");
+        CHECK(n0->find("velocity")->text == "0.787401556968689" && n0->find("modifierActiveState15")->kind == Value::Kind::False);
+        const Value* n1 = events[1].find("note");
+        CHECK(n1->find("modifierValue0")->text == "0.4791666567325592" && n1->find("modifierValue15")->text == "0.007874015718698502");
+        // Note On off again on the loop pad: back to 3, as the stock app writes it.
+        auto again = std::make_unique<Project>(*after);
+        again->tracks[0].pads[0].play = PadPlay::OneShot;
+        MpcSave off;
+        save_into_mpc_project(d, map, *after, *after_patterns, *again, *after_patterns, off);
+        CHECK(pads[0].find("triggerMode")->text == "3" && pads[0].find("layersv")->items[0].find("loopMode")->text == "1");
+        // The eight types, each as the stock app numbers it and read back as itself.
+        const std::pair<PadFilter, const char*> types[] {{PadFilter::Off, "0"}, {PadFilter::Classic, "29"}, {PadFilter::Lpf2, "2"},
+            {PadFilter::Lpf4, "3"}, {PadFilter::Hpf2, "7"}, {PadFilter::Hpf4, "8"}, {PadFilter::Bpf2, "11"}, {PadFilter::Bpf4, "12"}};
+        auto was = std::make_unique<Project>(*again);
+        for (const auto& [type, code] : types) {
+            auto now = std::make_unique<Project>(*was);
+            now->tracks[0].pads[0].filter = type;
+            MpcSave typed;
+            save_into_mpc_project(d, map, *was, *after_patterns, *now, *after_patterns, typed);
+            const Value* written = pads[0].find("synthSection")->find("filterData")->find("value0")->find("filterType");
+            CHECK(type == PadFilter::Off ? written->text == "0" || was->tracks[0].pads[0].filter == PadFilter::Off : written->text == code);
+            CHECK(mpc_filter(int(written->integer())) == type);
+            was = std::move(now);
+        }
+    }
+    // A sequence made in a project with others: the stock app lists every key in its map's order, wherever the new one
+    // falls; the three projects of the MPC run, their orders as the stock app wrote them.
+    struct Case { std::vector<int> keys; int added; std::vector<int> written; };
+    std::vector<int> b_keys, c_keys;
+    for (int k = 0; k < 30; ++k) if (k != 10) b_keys.push_back(k);
+    for (int k = 0; k < 64; ++k) if (k != 2 && k != 40 && k != 50 && k != 60 && k != 62) c_keys.push_back(k);
+    const Case cases[] {
+        {{10, 9, 8, 7, 6, 5, 17, 4, 16, 3, 2, 1, 0}, 11, {17, 0, 1, 2, 3, 16, 4, 5, 6, 7, 8, 9, 10, 11}},
+        {{17, 0, 1, 2, 3, 16, 4, 5, 6, 7, 8, 9, 10, 11}, 18, {18, 17, 0, 1, 2, 3, 16, 4, 5, 6, 7, 8, 9, 10, 11}},
+        {b_keys, 10, {29, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28}},
+        {c_keys, 2, {63, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16, 15, 14, 13, 0, 59, 1, 2, 61, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+                     29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 41, 42, 43, 44, 45, 46, 47, 48, 49, 51, 52, 53, 54, 55, 56, 57, 58}},
+    };
+    for (const auto& c : cases) {
+        Document d;
+        CHECK(parse(project_text(c.keys), d).empty());
+        MpcProjectMap map;
+        auto before = std::make_unique<Project>();
+        auto patterns = std::make_unique<PatternBank>();
+        setup(map, *before, c.keys);
+        auto after_patterns = std::make_unique<PatternBank>(*patterns);
+        Pattern& made = after_patterns->at[0][size_t(c.added)];
+        made.length = 7680;
+        Event hit;
+        hit.key = uint8_t(sampler_first_note); hit.length = 24;
+        made.add(hit);
+        MpcSave report;
+        save_into_mpc_project(d, map, *before, *patterns, *before, *after_patterns, report, {}, {}, 111.0);
+        CHECK(report.sequences == 1 && report.left_out == 0 && keys_of(d) == c.written);
+        for (size_t n = 0; n < c.written.size(); ++n) CHECK(map.sequence[size_t(c.written[n])] == int16_t(n)); // the map follows
+        // Its shape: "Sequence NN" at the settings' default tempo, a clip a track in track-name order, the drum track's
+        // named "Drum 001", each with midiBankAndProgramNumber twice.
+        const auto& sequences = d.root.find("data")->find("sequences")->items;
+        const Value* v = sequences[size_t(map.sequence[size_t(c.added)])].find("value");
+        const std::string name = std::string(c.added < 9 ? "Sequence 0" : "Sequence ") + std::to_string(c.added + 1);
+        CHECK(v->find("name")->text == name && v->find("bpm")->text == "111.0" && v->find("lengthBars")->text == "2");
+        const auto& clips = v->find("trackClipMaps")->items[0].items;
+        CHECK(clips.size() == 3 && clips[0].find("key")->text == "BoomBap Kit" && clips[1].find("key")->text == "Outputs 1/2"
+              && clips[2].find("key")->text == "Submix 1");
+        CHECK(clips[0].find("value")->find("name")->text == "Drum 001" && clips[2].find("value")->find("name")->text == "Submix 1");
+        for (const auto& clip : clips)
+            CHECK(std::count_if(clip.find("value")->members.begin(), clip.find("value")->members.end(),
+                                [](const auto& m) { return m.first == "midiBankAndProgramNumber"; }) == 2);
+        CHECK(clips[0].find("value")->find("eventList")->find("events")->items.size() == 1);
+    }
+    {
+        // A sequence with a tempo of its own keeps it; nothing written leaves a file's own order as it is (not a byte);
+        // anything written lists the sequences in the stock app's order.
+        Document d;
+        CHECK(parse(project_text({0, 1, 2}), d).empty());
+        const std::string untouched = write(d);
+        MpcProjectMap map;
+        auto before = std::make_unique<Project>();
+        auto patterns = std::make_unique<PatternBank>();
+        setup(map, *before, {0, 1, 2});
+        MpcSave none;
+        save_into_mpc_project(d, map, *before, *patterns, *before, *patterns, none, {}, {}, 111.0);
+        CHECK(write(d) == untouched && none.sequences == 0);
+        auto after = std::make_unique<Project>(*before);
+        after->pattern_tempo[5] = 925;
+        auto after_patterns = std::make_unique<PatternBank>(*patterns);
+        after_patterns->at[0][5].length = 3840;
+        Event hit;
+        hit.key = uint8_t(sampler_first_note); hit.length = 24;
+        after_patterns->at[0][5].add(hit);
+        MpcSave report;
+        save_into_mpc_project(d, map, *before, *patterns, *after, *after_patterns, report, {}, {}, 111.0);
+        CHECK((keys_of(d) == std::vector<int> {5, 2, 1, 0}) && map.sequence[5] == 0 && map.sequence[0] == 3);
+        CHECK(d.root.find("data")->find("sequences")->items[0].find("value")->find("bpm")->text == "92.5");
+    }
+    {
+        // A load, of any version: every sequence named by its place (the stock app's own "Sequence 05" and a user's name
+        // too) and listed in its order; once so, nothing to do.
+        Document d;
+        CHECK(parse("ACVS\n1.4.0.8\nSerialisableProjectData\njson\nLinux\n{\"data\": {\"sequences\": [{\"key\": 0, \"value\": "
+                    "{\"name\": \"Verse\"}}, {\"key\": 4, \"value\": {\"name\": \"Sequence 05\"}}, {\"key\": 17, \"value\": "
+                    "{\"name\": \"Seq B02\"}}]}}", d).empty());
+        Value& data = *d.root.find("data");
+        CHECK(stock_load(data) && (keys_of(d) == std::vector<int> {17, 4, 0}));
+        const auto& sequences = data.find("sequences")->items;
+        CHECK(sequences[1].find("value")->find("name")->text == "Seq A05" && sequences[0].find("value")->find("name")->text == "Seq B02");
+        CHECK(sequences[2].find("value")->find("name")->text == "Seq A01" && !stock_load(data));
+    }
+    {
+        // A pad's and the kit's fractions as the stock app's floats: session 3's A06 (Filter cutoff 48 %) came back from
+        // the stock app as 0.47999998927116396 where Purist had written 0.48.
+        Document d;
+        const std::string pad = "{\"mixable\": {\"volume\": 0.7079457640647888, \"pan\": 0.5}, \"tempo\": 120.0, \"synthSection\": "
+            "{\"velocitySensitivity\": 1.0, \"ampEnvelope\": {\"Attack\": {\"value0\": 0.0}, \"Decay\": {\"value0\": 0.0}, \"Sustain\": "
+            "{\"value0\": 1.0}, \"Release\": {\"value0\": 0.0}}, \"filterEnvelope\": {\"Attack\": {\"value0\": 0.0}, \"Decay\": {\"value0\": "
+            "0.0}, \"Sustain\": {\"value0\": 1.0}, \"Release\": {\"value0\": 0.0}}, \"filterData\": {\"value0\": {\"filterType\": 29, "
+            "\"filterCutoff\": 1.0, \"filterResonance\": 0.0, \"filterEnvelopeAmount\": 0.0}}}, \"layersv\": [{\"sliceInfo\": {\"Start\": 0, "
+            "\"End\": 100, \"LoopStart\": 0}}]}";
+        CHECK(parse("ACVS\n1.4.0.8\nSerialisableProjectData\njson\nLinux\n{\"data\": {\"tracks\": [{\"name\": \"BoomBap Kit\", "
+                    "\"program\": {\"type\": 0, \"mixable\": {\"volume\": 0.7079457640647888, \"pan\": 0.5}, \"drum\": {\"instruments\": ["
+                    + pad + ", " + pad + "]}}}], \"sequences\": []}}", d).empty());
+        MpcProjectMap map;
+        auto before = std::make_unique<Project>();
+        auto patterns = std::make_unique<PatternBank>();
+        setup(map, *before, {});
+        auto after = std::make_unique<Project>(*before);
+        PadSound& p = after->tracks[0].pads[0];
+        p.cutoff = 48; p.resonance = 33; p.filter_amount = 21; p.level = 90; p.pan = 10; p.attack = 7; p.decay = 13; p.sustain = 61;
+        p.release = 29; p.velocity_sense = 77; p.filter_attack = 3; p.filter_decay = 41; p.filter_sustain = 59; p.filter_release = 11;
+        p.own_tempo = 1234;
+        after->tracks[0].mix.level = 90; after->tracks[0].mix.pan = -30;
+        MpcSave report;
+        save_into_mpc_project(d, map, *before, *patterns, *after, *patterns, report);
+        CHECK(report.pads == 1 && report.tracks == 1);
+        const Value& program = *d.root.find("data")->find("tracks")->items[0].find("program");
+        const Value& a01 = program.find("drum")->find("instruments")->items[0];
+        const Value* filter = a01.find("synthSection")->find("filterData")->find("value0");
+        CHECK(filter->find("filterCutoff")->text == "0.47999998927116396");
+        auto is_float = [](const Value* v) { return v && v->text.find('.') != std::string::npos && double(float(v->number())) == v->number(); };
+        const Value* synth = a01.find("synthSection");
+        for (const Value* v : {filter->find("filterCutoff"), filter->find("filterResonance"), filter->find("filterEnvelopeAmount"),
+                               a01.find("mixable")->find("volume"), a01.find("mixable")->find("pan"), a01.find("tempo"),
+                               synth->find("velocitySensitivity"), program.find("mixable")->find("volume"), program.find("mixable")->find("pan")})
+            CHECK(is_float(v));
+        for (const char* envelope : {"ampEnvelope", "filterEnvelope"})
+            for (const char* stage : {"Attack", "Decay", "Sustain", "Release"}) CHECK(is_float(synth->find(envelope)->find(stage)->find("value0")));
+        CHECK(a01.find("mixable")->find("pan")->text == spelled(mpc_float(0.6)) && program.find("mixable")->find("pan")->text == spelled(mpc_float(0.2)));
+        CHECK(a01.find("mixable")->find("volume")->text != "0.7079457640647888" && a01.find("tempo")->text == spelled(mpc_float(123.4)));
+    }
+}
+
+// Sample mode's values at the stock app 1.4.0.8's steps (model/sampler.h StockValue; sample-purist
+// reference/session-1/FINDINGS.md, "Sample mode's value steps"): Melodee's values the nearest, a step dropped once
+// Melodee's value moves, kept in STPS, and written as the numbers the stock app writes for them.
+void stock_steps() {
+    using namespace melodee::xpj;
+    PadSound plain;
+    plain.attack = 30;
+    CHECK(own_step(plain, StockValue::Attack) == -1 && stock_step(plain, StockValue::Attack) == 38);
+    CHECK(stock_fraction(plain, StockValue::Attack) == 0.3 && pad_amount(plain, StockValue::Attack) == 30.0f);
+    CHECK(stock_fraction(plain, StockValue::Volume) == volume_of_level(100) && pad_gain(plain) == volume_gain(100));
+    PadSound p;
+    set_stock_step(p, StockValue::Attack, 3); // 2.36 %: Melodee's 2, as step 2 (1.57 %) is
+    CHECK(p.attack == 2 && own_step(p, StockValue::Attack) == 3 && stock_fraction(p, StockValue::Attack) == 3 / 127.0);
+    CHECK(std::fabs(pad_amount(p, StockValue::Attack) - 300.0f / 127.0f) < 1e-5f);
+    set_stock_step(p, StockValue::Cutoff, 200);
+    CHECK(p.cutoff == 100 && stock_step(p, StockValue::Cutoff) == 127);
+    p.attack = 50; // moved by Melodee: the step is not its own any more
+    CHECK(own_step(p, StockValue::Attack) == -1 && stock_step(p, StockValue::Attack) == 64 && stock_fraction(p, StockValue::Attack) == 0.5);
+    set_stock_step(p, StockValue::Volume, 50); // -6.04 dB
+    CHECK(p.level == level_of_volume(0.5) && stock_fraction(p, StockValue::Volume) == 0.5);
+    CHECK(std::fabs(20 * std::log10(pad_gain(p)) - stock_volume_db(50)) < 1e-3f && std::fabs(stock_volume_db(50) + 6.0412f) < 1e-3f);
+    for (int v = 0; v <= 100; ++v) CHECK(std::abs(step_of_melodee(StockValue::Volume, melodee_of_step(StockValue::Volume, v)) - v) <= 1);
+    for (int n = 0; n <= 127; ++n) CHECK(std::abs(step_of_melodee(StockValue::Decay, melodee_of_step(StockValue::Decay, n)) - n) <= 1);
+    Track kit;
+    kit.params[sampler::Level] = 100;
+    CHECK(kit_stock_step(kit) == 71 && kit_fraction(kit) == volume_of_level(100));
+    set_kit_stock_step(kit, 50);
+    CHECK(kit.params[sampler::Level] == level_of_volume(0.5) && kit_stock_step(kit) == 50 && kit_fraction(kit) == 0.5);
+
+    // STPS: kept by a project file; a pad with none and Melodee's own files have no section.
+    {
+        auto project = std::make_unique<Project>();
+        auto bank = std::make_unique<PatternBank>();
+        project->tracks[2].engine = EngineKind::Sampler;
+        project->tracks[2].pads[5].sample = 0;
+        project->tracks[2].pads[6].sample = 0;
+        const auto melodee_bytes = save_project(*project, *bank);
+        CHECK(std::search(melodee_bytes.begin(), melodee_bytes.end(), "STPS", "STPS" + 4) == melodee_bytes.end());
+        set_stock_step(project->tracks[2].pads[5], StockValue::FDecay, 77);
+        set_kit_stock_step(project->tracks[2], 43);
+        auto back = std::make_unique<Project>();
+        auto back_bank = std::make_unique<PatternBank>();
+        CHECK(load_project(save_project(*project, *bank), *back, *back_bank).empty());
+        CHECK(own_step(back->tracks[2].pads[5], StockValue::FDecay) == 77 && back->tracks[2].pads[5].filter_decay == 61);
+        CHECK(back->tracks[2].pads[6].steps == PadSound {}.steps && back->tracks[2].kit_step == 43 && kit_stock_step(back->tracks[2]) == 43);
+        // Fine Tune past Melodee's ±50 (the stock app's 90) in PFIN; within it, none.
+        project->tracks[2].pads[5].fine = 40; project->tracks[2].pads[6].fine = -50;
+        const auto within = save_project(*project, *bank);
+        CHECK(std::search(within.begin(), within.end(), "PFIN", "PFIN" + 4) == within.end());
+        project->tracks[2].pads[5].fine = 90; project->tracks[2].pads[6].fine = -70;
+        CHECK(load_project(save_project(*project, *bank), *back, *back_bank).empty());
+        CHECK(back->tracks[2].pads[5].fine == 90 && back->tracks[2].pads[6].fine == -70);
+    }
+
+    // Written as the stock app writes each step (the stock run's A01-A16), the tune in the sounding layer, the kit's
+    // volume in the track with volumeKnown.
+    const std::string pad = "{\"coarseTune\": 0, \"fineTune\": 0, \"mixable\": {\"volume\": 0.4300000071525574, \"pan\": 0.5}, "
+        "\"synthSection\": {\"velocitySensitivity\": 1.0, \"ampEnvelope\": {\"Attack\": {\"value0\": 0.0}, \"Decay\": {\"value0\": "
+        "0.04724400117993355}, \"Sustain\": {\"value0\": 1.0}, \"Release\": {\"value0\": 0.0}}, \"filterEnvelope\": {\"Attack\": "
+        "{\"value0\": 0.0}, \"Decay\": {\"value0\": 0.04724400117993355}, \"Sustain\": {\"value0\": 0.0}, \"Release\": {\"value0\": 0.0}}, "
+        "\"filterData\": {\"value0\": {\"filterType\": 2, \"filterCutoff\": 0.4300000071525574, \"filterResonance\": 0.0, "
+        "\"filterEnvelopeAmount\": 0.0}}}, \"layersv\": [{\"coarseTune\": -1, \"fineTune\": 0, \"pitch\": -1.0, \"sliceInfo\": "
+        "{\"Start\": 0, \"End\": 100, \"LoopStart\": 0}}]}";
+    Document d;
+    CHECK(parse("ACVS\n1.4.0.8\nSerialisableProjectData\njson\nLinux\n{\"data\": {\"tracks\": [{\"name\": \"BoomBap Kit\", "
+                "\"volume\": 1.0, \"volumeKnown\": false, \"program\": {\"type\": 0, \"mixable\": {\"volume\": 0.7079460024833679, "
+                "\"pan\": 0.5}, \"drum\": {\"instruments\": [" + pad + ", " + pad + "]}}}], \"sequences\": []}}", d).empty());
+    MpcProjectMap map;
+    map.tracks[0].json = 0; map.tracks[0].kit = true; map.tracks[0].name = "BoomBap Kit";
+    for (unsigned n = 0; n < 2; ++n) { map.tracks[0].pad[n].instrument = int16_t(n); map.tracks[0].pad[n].layer = 0; }
+    auto before = std::make_unique<Project>();
+    auto patterns = std::make_unique<PatternBank>();
+    before->tracks[0].engine = EngineKind::Sampler;
+    before->tracks[0].params[sampler::Level] = 100;
+    for (unsigned n = 0; n < 2; ++n) {
+        PadSound& b = before->tracks[0].pads[n];
+        b.sample = uint16_t(n); b.pitch = -1;
+        set_stock_step(b, StockValue::Volume, 43);
+        set_stock_step(b, StockValue::Attack, 2);
+        set_stock_step(b, StockValue::Decay, 6);
+        set_stock_step(b, StockValue::VelSense, 127);
+        set_stock_step(b, StockValue::Cutoff, 55); // 0.43 in the file: its nearest
+        set_stock_step(b, StockValue::FDecay, 6);
+    }
+    MpcSave none;
+    save_into_mpc_project(d, map, *before, *patterns, *before, *patterns, none);
+    CHECK(none.pads == 0 && none.tracks == 0);
+    auto after = std::make_unique<Project>(*before);
+    PadSound& a = after->tracks[0].pads[0];
+    set_stock_step(a, StockValue::Attack, 3);  // Melodee's 2 still: the step alone moved
+    set_stock_step(a, StockValue::Decay, 63);
+    set_stock_step(a, StockValue::VelSense, 4);
+    set_stock_step(a, StockValue::Cutoff, 56);
+    set_stock_step(a, StockValue::Volume, 51);
+    set_stock_step(a, StockValue::FDecay, 127);
+    a.fine = 90;
+    after->tracks[0].pads[1].pitch = 6; // Semi Tune
+    set_kit_stock_step(after->tracks[0], 50);
+    CHECK(a.attack == before->tracks[0].pads[0].attack);
+    MpcSave report;
+    save_into_mpc_project(d, map, *before, *patterns, *after, *patterns, report);
+    CHECK(report.pads == 2 && report.tracks == 1 && report.left_out == 0);
+    const Value& track = d.root.find("data")->find("tracks")->items[0];
+    CHECK(track.find("volume")->text == "0.5" && track.find("volumeKnown")->kind == Value::Kind::True);
+    CHECK(track.find("program")->find("mixable")->find("volume")->text == "0.7079460024833679");
+    const Value& a01 = track.find("program")->find("drum")->find("instruments")->items[0];
+    const Value* synth = a01.find("synthSection");
+    CHECK(synth->find("ampEnvelope")->find("Attack")->find("value0")->text == "0.023622047156095506"); // the stock app's text
+    CHECK(synth->find("ampEnvelope")->find("Decay")->find("value0")->text == "0.4960629940032959");
+    CHECK(synth->find("velocitySensitivity")->text == "0.031496062874794009");
+    CHECK(synth->find("filterData")->find("value0")->find("filterCutoff")->text == "0.4409448802471161");
+    CHECK(synth->find("filterEnvelope")->find("Decay")->find("value0")->text == "1.0");
+    CHECK(a01.find("mixable")->find("volume")->text == "0.5099999904632568");
+    CHECK(synth->find("ampEnvelope")->find("Release")->find("value0")->text == "0.0"); // untouched
+    const Value& layer = a01.find("layersv")->items[0];
+    CHECK(layer.find("fineTune")->text == "90" && layer.find("coarseTune")->text == "-1" && layer.find("pitch")->text == "-0.10000002384185791");
+    CHECK(a01.find("fineTune")->text == "0" && a01.find("coarseTune")->text == "0");
+    const Value& a02 = track.find("program")->find("drum")->find("instruments")->items[1];
+    const Value& layer2 = a02.find("layersv")->items[0];
+    CHECK(layer2.find("coarseTune")->text == "6" && layer2.find("pitch")->text == "6.0" && a02.find("coarseTune")->text == "0");
+    CHECK(a02.find("synthSection")->find("filterData")->find("value0")->find("filterCutoff")->text == "0.4300000071525574"); // untouched
+}
+
+// The stock MPC Sample's 16 Levels, chop types, loop crossfades and samples order, and a sample put on an empty pad
+// (sample-purist reference/session-1/FINDINGS.md, "16 Levels, a sample on an empty pad, chopProperties and Extract").
+void stock_levels_and_chops() {
+    using namespace melodee::xpj;
+    // 16 Levels: the stock run's takes, pad 1 to 16.
+    CHECK(stock_scales().size() == 19 && stock_scale_named("Major Bebop") == 17 && stock_scale_named("Mixo") == -1);
+    auto tune = [](const char* scale) {
+        std::vector<int> out;
+        for (int pad = 0; pad < 16; ++pad) out.push_back(stock_scale_semitones(unsigned(stock_scale_named(scale)), pad - 3));
+        return out;
+    };
+    CHECK((tune("Major") == std::vector<int> {-5, -3, -1, 0, 2, 4, 5, 7, 9, 11, 12, 14, 16, 17, 19, 21}));
+    CHECK((tune("Pentatonic Major") == std::vector<int> {-8, -5, -3, 0, 2, 4, 7, 9, 12, 14, 16, 19, 21, 24, 26, 28}));
+    CHECK((tune("Blues") == std::vector<int> {-6, -5, -2, 0, 3, 5, 6, 7, 10, 12, 15, 17, 18, 19, 22, 24}));
+    CHECK((tune("Major Bebop") == std::vector<int> {-4, -3, -1, 0, 2, 4, 5, 7, 8, 9, 11, 12, 14, 16, 17, 19}));
+    CHECK((tune("Persian") == std::vector<int> {-6, -4, -1, 0, 1, 4, 5, 6, 8, 11, 12, 13, 16, 17, 18, 20}));
+    CHECK((tune("Chromatic") == std::vector<int> {-3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}));
+    auto project = std::make_unique<Project>();
+    Track& kit = project->tracks[0];
+    kit.engine = EngineKind::Sampler;
+    kit.levels = true;
+    kit.levels_kind = uint8_t(LevelsKind::Tune);
+    CHECK(levels_of(*project, kit, 0).semitones == -3); // Melodee's ends while no stock scale
+    kit.levels_scale = uint8_t(stock_scale_named("Dorian"));
+    CHECK(levels_of(*project, kit, 0).semitones == -5 && levels_of(*project, kit, 3).semitones == 0 && levels_of(*project, kit, 15).semitones == 21);
+    kit.levels_kind = uint8_t(LevelsKind::Velocity);
+    CHECK(levels_of(*project, kit, 0).velocity == 7 && levels_of(*project, kit, 7).velocity == 63 && levels_of(*project, kit, 15).velocity == 127);
+    kit.levels_kind = uint8_t(LevelsKind::Filter);
+    CHECK(levels_of(*project, kit, 0).cutoff == stock_level_cutoff_base && levels_of(*project, kit, 15).cutoff == stock_level_cutoff_base + 15);
+    CHECK(stock_cutoff_modifier(0) == 7 / 127.0 && stock_cutoff_modifier(15) == 1.0);
+    CHECK(std::fabs(stock_level_cutoff(50, 15) - 100) < 1e-4f && stock_level_cutoff(50, 0) < 6 && stock_level_cutoff(50, 8) > 50);
+
+    // PCHP: a pad's chop type kept by a project file; Melodee's own files have none.
+    {
+        auto p = std::make_unique<Project>();
+        auto bank = std::make_unique<PatternBank>();
+        p->tracks[1].engine = EngineKind::Sampler;
+        p->tracks[1].pads[4].sample = 0;
+        const auto melodee_bytes = save_project(*p, *bank);
+        CHECK(std::search(melodee_bytes.begin(), melodee_bytes.end(), "PCHP", "PCHP" + 4) == melodee_bytes.end());
+        p->tracks[1].pads[4].stock_chop = 2; p->tracks[1].pads[4].stock_regions = 8; p->tracks[1].pads[4].stock_threshold = 30;
+        auto back = std::make_unique<Project>();
+        auto back_bank = std::make_unique<PatternBank>();
+        CHECK(load_project(save_project(*p, *bank), *back, *back_bank).empty());
+        const auto& pad = back->tracks[1].pads[4];
+        CHECK(pad.stock_chop == 2 && pad.stock_regions == 8 && pad.stock_threshold == 30 && back->tracks[1].pads[5].stock_chop == PadSound::no_stock_chop);
+        // A 16 Levels Filter note at the stock app's level (past Melodee's 101) kept as it is.
+        Event e; e.key = uint8_t(sampler_first_note + 4); e.cutoff = uint8_t(stock_level_cutoff_base + 16);
+        bank->at[1][0].length = 3840; bank->at[1][0].add(e);
+        e.tick = 240; e.cutoff = 101; bank->at[1][0].add(e);
+        CHECK(load_project(save_project(*p, *bank), *back, *back_bank).empty());
+        CHECK(back_bank->at[1][0].events.size() == 2 && back_bank->at[1][0].events[0].cutoff == stock_level_cutoff_base + 16
+              && back_bank->at[1][0].events[1].cutoff == 101);
+    }
+
+    // A load: loop crossfades as the stock app holds them, the samples list in its order.
+    auto layer = [](const char* file, int start, int loop, int fade) {
+        return std::string("{\"sampleName\": \"x\", \"sampleFile\": \"") + file + "\", \"sliceInfo\": {\"Start\": " + std::to_string(start)
+            + ", \"End\": 100, \"LoopStart\": " + std::to_string(loop) + ", \"LoopCrossfadeLength\": " + std::to_string(fade) + "}}";
+    };
+    Document d;
+    CHECK(parse("ACVS\n1.4.0.8\nSerialisableProjectData\njson\nLinux\n{\"data\": {\"samples\": [{\"name\": \"b long\", \"loadImpl\": 1}, "
+                "{\"name\": \"B short\", \"loadImpl\": 0}, {\"name\": \"a long\", \"loadImpl\": 1}, {\"name\": \"Minta\", \"loadImpl\": 0}, "
+                "{\"name\": \"MKitD\", \"loadImpl\": 0}], \"tracks\": [{\"name\": \"Drum 001\", \"program\": {\"drum\": {\"instruments\": [{\"layersv\": ["
+                + layer("a.wav", 0, 0, 0) + ", " + layer("b.wav", 0, 0, -1) + ", " + layer("c.wav", 0, 66, -1) + ", " + layer("", 0, 0, -1) + ", "
+                + layer("d.wav", 5, 5, 0) + ", " + layer("e.wav", 0, 0, 300) + "]}]}}}], \"sequences\": []}}", d).empty());
+    Value& data = *d.root.find("data");
+    CHECK(stock_load(data));
+    auto fade = [&](size_t n) { return data.find("tracks")->items[0].find("program")->find("drum")->find("instruments")->items[0]
+                                          .find("layersv")->items[n].find("sliceInfo")->find("LoopCrossfadeLength")->text; };
+    CHECK(fade(0) == "-1" && fade(1) == "0" && fade(2) == "0" && fade(3) == "-1" && fade(4) == "0" && fade(5) == "300");
+    std::vector<std::string> names;
+    for (const auto& s : data.find("samples")->items) names.push_back(s.find("name")->text);
+    CHECK((names == std::vector<std::string> {"B short", "Minta", "MKitD", "a long", "b long"}));
+    CHECK(stock_load(data) && fade(0) == "0" && fade(1) == "-1" && !order_samples(data)); // loaded again: back
+
+    // Written: a sample put on an empty pad against what its instrument held; a chop type; 16 Levels notes.
+    const std::string instrument = "{\"coarseTune\": 0, \"fineTune\": 0, \"monophonic\": true, \"mixable\": {\"volume\": 0.5, \"pan\": 0.25}, "
+        "\"triggerMode\": 0, \"synthSection\": {\"velocitySensitivity\": 0.4000000059604645, \"ampEnvelope\": {\"Attack\": {\"value0\": 0.25}, "
+        "\"Decay\": {\"value0\": 0.6000000238418579}, \"Sustain\": {\"value0\": 1.0}, \"Release\": {\"value0\": 0.0}}, \"filterEnvelope\": "
+        "{\"Attack\": {\"value0\": 0.125}, \"Decay\": {\"value0\": 0.375}, \"Sustain\": {\"value0\": 1.0}, \"Release\": {\"value0\": 0.0}}, "
+        "\"filterData\": {\"value0\": {\"filterType\": 3, \"filterCutoff\": 0.30000001192092896, \"filterResonance\": 0.0, "
+        "\"filterEnvelopeAmount\": 0.0}}}, \"chopProperties\": {\"version\": 1, \"chopMode\": 0, \"chopThreshold\": 65, \"chopMinSliceTime\": 100, "
+        "\"chopRegions\": 16}, \"layersv\": [{\"sampleName\": \"\", \"sampleFile\": \"\", \"coarseTune\": 0, \"fineTune\": 0, \"pitch\": 0.0, "
+        "\"offset\": 0, \"direction\": 0, \"sliceInfo\": {\"Start\": 0, \"End\": 0, \"LoopStart\": 0, \"LoopCrossfadeLength\": 0}}]}";
+    Document w;
+    CHECK(parse("ACVS\n1.4.0.8\nSerialisableProjectData\njson\nLinux\n{\"data\": {\"samples\": [], \"tracks\": [{\"name\": \"Drum 001\", "
+                "\"program\": {\"type\": 0, \"samples\": [], \"drum\": {\"instruments\": [" + instrument + ", " + instrument + "]}}}], "
+                "\"sequences\": [{\"key\": 0, \"value\": {\"name\": \"Seq A01\", \"lengthPulses\": 7680, \"trackClipMaps\": [[{\"key\": "
+                "\"Drum 001\", \"value\": {\"eventList\": {\"events\": []}}}]]}}]}}", w).empty());
+    MpcProjectMap map;
+    map.tracks[0].json = 0; map.tracks[0].kit = true; map.tracks[0].name = "Drum 001";
+    map.tracks[0].note[0] = 36; map.tracks[0].note[1] = 37;
+    map.sequence[0] = 0;
+    map.tracks[0].pad[0].instrument = 0; map.tracks[0].pad[0].layer = 0;
+    PadSound held; // as the importer reads A02's instrument with stock_steps: its own values
+    held.sample = no_sample; held.level = 63; held.pan = -25; held.filter = PadFilter::Lpf4;
+    set_stock_step(held, StockValue::Attack, 32); set_stock_step(held, StockValue::Decay, 76);
+    set_stock_step(held, StockValue::VelSense, 51); set_stock_step(held, StockValue::Cutoff, 38);
+    set_stock_step(held, StockValue::FAttack, 16); set_stock_step(held, StockValue::FDecay, 48);
+    map.tracks[0].pad[1].has_empty = true; map.tracks[0].pad[1].empty = held;
+    auto before = std::make_unique<Project>();
+    auto patterns = std::make_unique<PatternBank>();
+    before->tracks[0].engine = EngineKind::Sampler;
+    before->tracks[0].pads[0].sample = 0;
+    patterns->at[0][0].length = 7680 / (960 / ticks_per_quarter);
+    std::snprintf(before->samples.edit(0).path, sizeof(SampleRef::path), "/card/a.wav");
+    std::snprintf(before->samples.edit(1).path, sizeof(SampleRef::path), "/card/PT Land.wav");
+    auto after = std::make_unique<Project>(*before);
+    auto after_patterns = std::make_unique<PatternBank>(*patterns);
+    PadSound landed = held; // the app's pad: its values, the envelopes at the Project Defaults
+    landed.sample = 1;
+    set_stock_step(landed, StockValue::Attack, 1); set_stock_step(landed, StockValue::Decay, 6);
+    set_stock_step(landed, StockValue::FAttack, 1); set_stock_step(landed, StockValue::FDecay, 6);
+    after->tracks[0].pads[1] = landed;
+    after->tracks[0].pads[0].stock_chop = 2; after->tracks[0].pads[0].stock_regions = 8; // Regions 8 on A01
+    Event filter_hit; filter_hit.tick = 0; filter_hit.key = uint8_t(sampler_first_note); filter_hit.velocity = 100;
+    filter_hit.cutoff = uint8_t(stock_level_cutoff_base + 1 + 7); // pad 8
+    Event tune_hit = filter_hit; tune_hit.tick = 24; tune_hit.cutoff = 0; tune_hit.flags = step_tuned; // pad 4: 0 semitones
+    after_patterns->at[0][0].add(filter_hit);
+    after_patterns->at[0][0].add(tune_hit);
+    MpcSave report;
+    save_into_mpc_project(w, map, *before, *patterns, *after, *after_patterns, report, [](const std::string&) { return 22050u; },
+                          {}, 0, [](const std::string&) { return 0.5; });
+    CHECK(report.left_out == 0);
+    const Value& ins = *w.root.find("data")->find("tracks")->items[0].find("program")->find("drum")->find("instruments");
+    const Value& a02 = ins.items[1];
+    CHECK(a02.find("layersv")->items[0].find("sampleFile")->text == "PT Land.wav" && a02.find("mixable")->find("volume")->text == "0.5");
+    CHECK(a02.find("layersv")->items[0].find("sliceInfo")->find("LoopCrossfadeLength")->text == "-1"); // loaded from the card
+    CHECK(a02.find("synthSection")->find("filterData")->find("value0")->find("filterType")->text == "3"); // the instrument's, kept
+    CHECK(a02.find("synthSection")->find("ampEnvelope")->find("Attack")->find("value0")->text == "0.007874015718698502");
+    CHECK(a02.find("synthSection")->find("filterEnvelope")->find("Decay")->find("value0")->text == "0.04724409431219101");
+    CHECK(a02.find("synthSection")->find("velocitySensitivity")->text == "0.4000000059604645"); // untouched text
+    CHECK(ins.items[0].find("chopProperties")->find("chopMode")->text == "2" && ins.items[0].find("chopProperties")->find("chopRegions")->text == "8");
+    CHECK(w.root.find("data")->find("samples")->items[0].find("loadImpl")->text == "0");
+    const Value& events = *w.root.find("data")->find("sequences")->items[0].find("value")->find("trackClipMaps")->items[0].items[0]
+                               .find("value")->find("eventList")->find("events");
+    CHECK(events.items.size() == 2);
+    const Value& f = *events.items[0].find("note");
+    CHECK(f.find("modifierActiveState2")->kind == Value::Kind::True && f.find("modifierValue2")->text == "0.4960629940032959");
+    CHECK(f.find("EnumCerealisationWrapper(selectedModifierType)")->text == "Cutoff" && f.find("modifierActiveState0")->kind == Value::Kind::False);
+    const Value& t = *events.items[1].find("note");
+    CHECK(t.find("modifierActiveState0")->kind == Value::Kind::True && t.find("modifierValue0")->text == "0.5");
+}
+
+// An older MPC Sample project brought up to the stock app's layout (shell/xpj_upgrade.h): members in the schema's
+// order, versions, defaults, dropped members, and the stock app 1.4.0.8's own changes; untouched numbers keep text.
+void xpj_upgrade_layout() {
+    using namespace melodee::xpj;
+    const std::string schema_text =
+        "ACVS\n1.4.0.8\nPuristUpgradeSchema\njson\nLinux\n{\"patterns\":[\n"
+        "{\"path\":\"\",\"keys\":[\"data\"]},\n"
+        "{\"path\":\".data\",\"keys\":[\"version\",\"scene\",\"tracks\",\"sequences\",\"clipPlayerData\",\"looperLoopPool\"],\"version\":31,"
+        "\"defaults\":{\"looperLoopPool\":{\"clips\":[]}}},\n"
+        "{\"path\":\".data.clipPlayerData\",\"keys\":[\"version\",\"trackClipTransportMap\"],\"version\":1,\"defaults\":{\"version\":1}},\n"
+        "{\"path\":\".data.tracks[]\",\"keys\":[\"version\",\"name\",\"program\",\"volume\"],\"version\":6},\n"
+        "{\"path\":\".data.tracks[].program\",\"keys\":[\"version\",\"drum\",\"samples\"],\"version\":6,\"defaults\":{\"samples\":[]}},\n"
+        "{\"path\":\".data.tracks[].program.drum.instruments[]\",\"keys\":[\"version\",\"triggerMode\",\"synthSection\",\"layersv\",\"midiOutChannel\",\"velocityScale\"],"
+        "\"version\":29,\"defaults\":{\"velocityScale\":1.0}}\n]}";
+    UpgradeSchema schema;
+    CHECK(read_schema(schema_text, schema).empty() && schema.app == "1.4.0.8" && schema.data_version == 31);
+    const std::string pad = "{\"version\":25,\"midiOutChannel\":1,\"triggerMode\":3,\"synthSection\":{\"ampEnvelope\":{\"Attack\":{\"value0\":0.015748031437397003},"
+                            "\"Decay\":{\"value0\":0.04724400117993355}}},\"layersv\":[{\"sampleName\":\"%s\"}],\"userSelectableWarpPoolIndex\":14}";
+    auto pad_with = [&](const char* sample) { char text[512]; std::snprintf(text, sizeof text, pad.c_str(), sample); return std::string(text); };
+    const std::string old_text =
+        "ACVS\n0.1.0.1230\nSerialisableProjectData\njson\nOSX\n{\"data\":{\"version\":27,\"gone\":1,"
+        "\"scene\":{\"mapping\":[[\"B,0,2,Local,no\"]],\"value\":[[0.20000000298023225]]},"
+        "\"tracks\":[{\"version\":5,\"volume\":0.7079457640647888,\"name\":\"Zed\",\"solo\":false,\"samples\":[{\"name\":\"Kick\"}],"
+        "\"program\":{\"version\":5,\"drum\":{\"instruments\":[" + pad_with("Kick") + "," + pad_with("") + "]}}},"
+        "{\"version\":5,\"name\":\"Alpha\",\"program\":{\"version\":5,\"drum\":{\"inserts\":[{\"plugin\":{\"description\":{"
+        "\"name\":\"Colour Compressor\",\"descriptiveName\":\"Colour Compressor\",\"fileOrIdentifier\":\"Colour Compressor\",\"uid\":1128492400}}}]}}}],"
+        "\"sequences\":[{\"key\":2,\"value\":{\"name\":\"Sequence 03\"}},{\"key\":17,\"value\":{\"name\":\"Sequence 18\"}},"
+        "{\"key\":0,\"value\":{\"name\":\"Sequence 01\"}},{\"key\":4,\"value\":{\"name\":\"Sequence 05\"}},"
+        "{\"key\":1,\"value\":{\"name\":\"Sequence 02\"}},{\"key\":3,\"value\":{\"name\":\"Sequence 04\"}}],"
+        "\"clipPlayerData\":{\"clipPlayerTransportState\":[[{\"key\":0,\"value\":1}],[{\"key\":0,\"value\":2}]]}}}";
+    Document d;
+    CHECK(parse(old_text, d).empty() && needs_upgrade(d, schema));
+    CHECK(upgrade(d, schema) && !needs_upgrade(d, schema) && d.header[1] == "1.4.0.8" && d.header[4] == "Linux");
+    const Value& data = *d.root.find("data");
+    std::vector<std::string> keys;
+    for (const auto& m : data.members) keys.push_back(m.first);
+    CHECK((keys == std::vector<std::string> {"version", "scene", "tracks", "sequences", "clipPlayerData", "looperLoopPool"})); // order, "gone" dropped, default added
+    CHECK(data.find("version")->text == "31" && data.find("looperLoopPool")->find("clips")->is_array());
+    const Value& zed = data.find("tracks")->items[0];
+    keys.clear();
+    for (const auto& m : zed.members) keys.push_back(m.first);
+    CHECK((keys == std::vector<std::string> {"version", "name", "program", "volume"})); // "solo" gone, samples moved
+    CHECK(zed.find("volume")->text == "0.7079457640647888" && zed.find("version")->text == "6");
+    const Value& program = *zed.find("program");
+    CHECK(program.find("samples")->items.size() == 1 && program.find("samples")->items[0].find("name")->text == "Kick");
+    const Value& kick = program.find("drum")->find("instruments")->items[0];
+    const Value& empty = program.find("drum")->find("instruments")->items[1];
+    CHECK(kick.find("version")->text == "29" && kick.find("velocityScale")->text == "1.0" && !kick.find("userSelectableWarpPoolIndex"));
+    CHECK(kick.find("midiOutChannel")->text == "1" && kick.find("triggerMode")->text == "0"); // the channel: apply_stock_midi
+    auto attack = [](const Value& p) { return p.find("synthSection")->find("ampEnvelope")->find("Attack")->find("value0")->text; };
+    auto decay = [](const Value& p) { return p.find("synthSection")->find("ampEnvelope")->find("Decay")->find("value0")->text; };
+    CHECK(attack(kick) == "0.015748031437397003" && decay(kick) == "0.04724400117993355"); // a pad with a sound keeps its own
+    CHECK(attack(empty) == "0.007874015718698502" && decay(empty) == "0.04724409431219101"); // an empty one: 1.4's defaults
+    const Value* insert = data.find("tracks")->items[1].find("program")->find("drum")->find("inserts");
+    CHECK(insert && insert->items.size() == 1); // no layout for it: kept, its contents laid out
+    const Value& description = *insert->items[0].find("plugin")->find("description");
+    CHECK(description.find("name")->text == "Color Compressor" && description.find("fileOrIdentifier")->text == "Color Compressor"
+          && description.find("uid")->text == "1128484176");
+    std::vector<std::string> sequences; // in the stock app's map order: 17 shares 4's bucket of 13, in front of it
+    for (const auto& s : data.find("sequences")->items) sequences.push_back(s.find("value")->find("name")->text);
+    CHECK((sequences == std::vector<std::string> {"Seq B02", "Seq A05", "Seq A04", "Seq A03", "Seq A02", "Seq A01"}));
+    const Value& player = *data.find("clipPlayerData");
+    CHECK(player.members.size() == 2 && player.find("version")->text == "1");
+    const auto& map = player.find("trackClipTransportMap")->items; // keyed by track name, in name order
+    CHECK(map.size() == 2 && map[0].find("key")->text == "Alpha" && map[0].find("value")->items[0].find("value")->text == "2");
+    const Value& scene = *data.find("scene");
+    CHECK(scene.find("mapping")->items[0].items.size() == 265 && scene.find("mapping")->items[0].items[264].text.empty());
+    CHECK(scene.find("value")->items[0].items.size() == 265 && scene.find("value")->items[0].items[0].text == "0.20000000298023225");
+    Document again;
+    CHECK(parse(write(d), again).empty() && !upgrade(again, schema)); // current now: nothing more to do
+}
+
+// The stock app's map order and the MIDI settings it writes into every project (shell/xpj_upgrade.h).
+void xpj_stock_writes() {
+    using namespace melodee::xpj;
+    // Stock 1.4.0.8's factory temp project lists its 64 sequences as a Mac's map had them; the stock app wrote them so.
+    const std::vector<int64_t> mac {112, 96, 87, 71, 55, 86, 39, 85, 38, 84, 37, 83, 36, 82, 35, 81, 34, 80, 33, 32, 69, 119,
+                                    22, 68, 118, 21, 67, 117, 20, 66, 116, 19, 65, 115, 18, 54, 7, 64, 114, 17, 53, 103, 6, 113,
+                                    16, 52, 102, 5, 51, 101, 4, 50, 100, 3, 49, 99, 2, 48, 98, 1, 70, 23, 97, 0};
+    const std::vector<int64_t> stock {119, 118, 117, 116, 115, 39, 98, 38, 97, 37, 96, 52, 23, 82, 51, 22, 81, 50, 21, 80, 0, 1,
+                                      2, 32, 3, 16, 33, 4, 17, 34, 5, 64, 18, 35, 6, 65, 48, 19, 36, 7, 66, 49, 20, 53, 112, 54,
+                                      113, 55, 114, 67, 68, 69, 70, 71, 83, 84, 85, 86, 87, 99, 100, 101, 102, 103};
+    CHECK(stock_map_order(mac) == stock && stock_map_order(stock) == stock); // its own order stays
+    CHECK((stock_map_order({0, 1, 2, 11}) == std::vector<int64_t> {11, 2, 1, 0}) && stock_map_order({}).empty());
+    std::vector<int64_t> many, grown; // past 13 keys the map grows to 29 buckets and turns its list round
+    for (int64_t k = 0; k <= 26; ++k) many.push_back(k);
+    for (int64_t k = 26; k >= 13; --k) grown.push_back(k);
+    for (int64_t k = 0; k <= 12; ++k) grown.push_back(k);
+    CHECK(stock_map_order(many) == grown); // as GCC 16's std::unordered_map<int, ...> gives them
+    const std::string port = "{\"type\":%d,\"deviceName\":\"%s\",\"deviceId\":\"%s\",\"os\":\"OSX\"}";
+    auto route = [&](int type, const char* name, const char* id) { char t[160]; std::snprintf(t, sizeof t, port.c_str(), type, name, id); return std::string(t); };
+    const std::string text = "ACVS\n1.4.0.8\nSerialisableProjectData\njson\nLinux\n{\"data\":{\"tracks\":["
+        "{\"midiInputRoute\":{\"inputPort\":" + route(0, "External MIDI", "16-0") + ",\"inputChannel\":1},"
+        "\"midiOutputRoute\":{\"outputPort\":" + route(1, "External MIDI", "16-0") + ",\"outputChannel\":2},"
+        "\"program\":{\"drum\":{\"instruments\":[{\"midiOutChannel\":1},{\"midiOutChannel\":0}]}}},"
+        "{\"midiInputRoute\":{\"inputPort\":" + route(0, "All Ports", "") + ",\"inputChannel\":4},"
+        "\"midiOutputRoute\":{\"outputPort\":" + route(1, "<none>", "") + ",\"outputChannel\":0},"
+        "\"program\":{\"drum\":{\"instruments\":[{\"midiOutChannel\":1}]}}}]}}";
+    Document d;
+    CHECK(parse(text, d).empty());
+    Value& data = *d.root.find("data");
+    StockMidi usb;
+    usb.port_name = "USB MIDI Port";
+    usb.port_id = "28-0";
+    usb.in_channel = 3;
+    usb.out_channel = 5;
+    CHECK(apply_stock_midi(data, usb) && !apply_stock_midi(data, usb));
+    const Value& drum = data.find("tracks")->items[0];
+    const Value& submix = data.find("tracks")->items[1];
+    auto in = [](const Value& t, const char* key) { return t.find("midiInputRoute")->find("inputPort")->find(key)->text; };
+    auto out = [](const Value& t, const char* key) { return t.find("midiOutputRoute")->find("outputPort")->find(key)->text; };
+    CHECK(in(drum, "deviceName") == "USB MIDI Port" && in(drum, "deviceId") == "28-0" && in(drum, "os") == "Linux");
+    CHECK(out(drum, "deviceName") == "USB MIDI Port" && out(drum, "deviceId") == "28-0" && out(drum, "os") == "Linux");
+    CHECK(drum.find("midiInputRoute")->find("inputChannel")->text == "3" && drum.find("midiOutputRoute")->find("outputChannel")->text == "2");
+    for (const auto& pad : drum.find("program")->find("drum")->find("instruments")->items) CHECK(pad.find("midiOutChannel")->text == "5");
+    CHECK(in(submix, "deviceName") == "All Ports" && in(submix, "deviceId").empty() && in(submix, "os") == "Linux" && out(submix, "os") == "Linux");
+    CHECK(submix.find("midiInputRoute")->find("inputChannel")->text == "4"); // no device: its channel and pads stay
+    CHECK(submix.find("program")->find("drum")->find("instruments")->items[0].find("midiOutChannel")->text == "1");
+    CHECK(apply_stock_midi(data, StockMidi {}) && in(drum, "deviceName") == "External MIDI" && in(drum, "deviceId") == "20-0");
+    CHECK(drum.find("midiInputRoute")->find("inputChannel")->text == "0");
+}
+
+// What the stock app's New Project takes from its settings' Project Defaults (shell/xpj_upgrade.h): stock 1.4.0.8's
+// blank as the factory entries left it, then as it wrote it with the entries changed.
+void xpj_new_project_defaults() {
+    using namespace melodee::xpj;
+    const std::string pad = "{\"synthSection\":{\"filterData\":{\"value0\":{\"filterType\":29}},"
+        "\"ampEnvelope\":{\"Attack\":{\"value0\":0.007874015718698502},\"Decay\":{\"value0\":0.04724409431219101},"
+        "\"Sustain\":{\"value0\":1.0},\"Release\":{\"value0\":0.0}},"
+        "\"filterEnvelope\":{\"Attack\":{\"value0\":0.007874015718698502},\"Decay\":{\"value0\":0.04724409431219101}}}}";
+    const std::string text = "ACVS\n1.4.0.8\nSerialisableProjectData\njson\nLinux\n{\"data\":{\"masterTempoEnabled\":false,"
+        "\"masterTempo\":128.0,\"tracks\":["
+        "{\"colour\":5374207,\"midiMonitorable\":{\"state\":2},\"program\":{\"type\":0,\"drum\":{\"instruments\":[" + pad + "," + pad + "]}}},"
+        "{\"colour\":16739607,\"midiMonitorable\":{\"state\":2},\"program\":{\"type\":8}}]}}";
+    Document d;
+    CHECK(parse(text, d).empty());
+    Value& data = *d.root.find("data");
+    const std::string blank = write(d);
+    CHECK(!apply_new_project_defaults(data, NewProjectDefaults {})); // the factory entries: the blank as stock wrote it
+    CHECK(write(d) == blank);
+    NewProjectDefaults changed; // the entries of the stock run, and what stock wrote from them
+    changed.tempo = 111.0;
+    changed.master_tempo = true;
+    changed.fixed_colour = true;
+    changed.colour = 16711680;
+    changed.midi_monitor = 1;
+    changed.filter_type = 3;
+    changed.env_attack = 11;
+    changed.env_decay = 16;
+    CHECK(apply_new_project_defaults(data, changed) && !apply_new_project_defaults(data, changed));
+    CHECK(data.find("masterTempo")->text == "111.0" && data.find("masterTempoEnabled")->boolean());
+    const Value& drum = data.find("tracks")->items[0];
+    const Value& submix = data.find("tracks")->items[1];
+    CHECK(drum.find("colour")->text == "16711680" && submix.find("colour")->text == "16739607"); // the drum track only
+    CHECK(drum.find("midiMonitorable")->find("state")->text == "1" && submix.find("midiMonitorable")->find("state")->text == "1");
+    for (const auto& p : drum.find("program")->find("drum")->find("instruments")->items) {
+        const Value& synth = *p.find("synthSection");
+        CHECK(synth.find("filterData")->find("value0")->find("filterType")->text == "3");
+        for (const char* envelope : {"ampEnvelope", "filterEnvelope"}) {
+            CHECK(synth.find(envelope)->find("Attack")->find("value0")->text == "0.08661417663097382");
+            CHECK(synth.find(envelope)->find("Decay")->find("value0")->text == "0.12598425149917603");
+        }
+        CHECK(synth.find("ampEnvelope")->find("Sustain")->find("value0")->text == "1.0"); // Sustain and Release not read
+        CHECK(synth.find("ampEnvelope")->find("Release")->find("value0")->text == "0.0");
+    }
+    NewProjectDefaults off = changed; // the fixed colour off: the drum track keeps its colour
+    off.fixed_colour = false;
+    off.colour = 255;
+    CHECK(!apply_new_project_defaults(data, off) && drum.find("colour")->text == "16711680");
+    CHECK(apply_new_project_defaults(data, NewProjectDefaults {}) && data.find("masterTempo")->text == "128.0");
+}
+
+void xpj_document_round_trip() {
+    using namespace melodee::xpj;
+    const std::string text = "ACVS\n1.4.0.8\nSerialisableProjectData\njson\nLinux\n{\n\"data\": {\n\"version\": 31,\n"
+                             "\"volume\": 0.7079457640647888,\n\"name\": \"Kit \\\"A\\\" \\\\ 1\\n\",\n\"on\": true,\n"
+                             "\"off\": false,\n\"none\": null,\n\"empty\": {},\n\"list\": [],\n\"items\": [\n{\n"
+                             "\"item.sequenceIndex\": 0,\n\"item.repeats\": 1\n},\n0.20000000298023225\n],\n\"big\": 1e-7\n}\n}";
+    Document d;
+    CHECK(parse(text, d).empty());
+    CHECK(d.header.size() == 5 && d.header[1] == "1.4.0.8" && d.header[4] == "Linux");
+    CHECK(write(d) == text); // byte for byte, a non-shortest spelling (…225) kept as read
+    Value* data = d.root.find("data");
+    CHECK(data && data->find("version")->integer() == 31 && data->find("on")->boolean() && !data->find("off")->boolean(true));
+    CHECK(data->find("name")->text == "Kit \"A\" \\ 1\n");
+    CHECK(data->find("items")->items[0].find("item.repeats")->integer() == 1);
+    CHECK(!data->find("missing") && !data->find("version")->find("x"));
+    // A value set to what it holds keeps its text; a new one is spelled as the MPC spells it.
+    data->find("items")->items[1].set_number(0.20000000298023224);
+    CHECK(write(d) == text);
+    data->find("volume")->set_number(0.5);
+    data->find("version")->set_integer(32);
+    data->find("on")->set_bool(false);
+    data->find("name")->set_string("B\t");
+    const std::string changed = write(d);
+    CHECK(changed.find("\"volume\": 0.5,\n") != std::string::npos && changed.find("\"version\": 32,\n") != std::string::npos);
+    CHECK(changed.find("\"on\": false,\n") != std::string::npos && changed.find("\"name\": \"B\\t\",\n") != std::string::npos);
+    // RapidJSON's spelling: ".0" on whole numbers, plain digits from 1e-6 below 1e21, else an exponent.
+    CHECK(format_double(0) == "0.0" && format_double(-0.0) == "-0.0" && format_double(1) == "1.0");
+    CHECK(format_double(100) == "100.0" && format_double(-2.5) == "-2.5" && format_double(0.001234) == "0.001234");
+    CHECK(format_double(1e-7) == "1e-7" && format_double(1.5e-7) == "1.5e-7" && format_double(1.5e30) == "1.5e30");
+    CHECK(format_double(0.0000012) == "0.0000012" && format_double(1e21) == "1e21" && format_double(1e20) == "100000000000000000000.0");
+    // Grisu2's digits as the stock app writes them, one off the shortest text in the last digit: 2/127 and 40/127 as
+    // floats, 0.2f; each reads back as the same double.
+    const std::pair<double, const char*> grisu[] = {{0.015748031437397003, "0.015748031437397004"},
+                                                   {0.31496062874794006, "0.31496062874794009"},
+                                                   {0.7401574850082397, "0.7401574850082398"},
+                                                   {0.20000000298023224, "0.20000000298023225"}};
+    for (const auto& [value, text] : grisu)
+        CHECK(format_double(value) == text && std::strtod(text, nullptr) == value);
+    data->find("volume")->set_number(0.31496062874794006);
+    CHECK(write(d).find("\"volume\": 0.31496062874794009,\n") != std::string::npos);
+    // Trailing NUL bytes are let be; text after the JSON or a broken file is refused.
+    CHECK(parse(text + std::string(3, '\0'), d).empty());
+    CHECK(!parse(text + "x", d).empty() && !parse("ACVS\n{\n\"a\" 1}", d).empty() && !parse("no json", d).empty());
+}
+
 void slice_hit_notes() {
     const uint8_t key = uint8_t(sampler_first_note + 4);
     // Two slices of one pad on one tick are two notes, in slice order; the same slice again replaces it.
@@ -11230,7 +12592,742 @@ void elektron_sequencing() {
     std::puts("elektron sequencing ok");
 }
 
+// A bank file of several banks (Save Bank with banks picked): each with the bank it was saved from, the first at the
+// top as a one-bank file's, so load_bank (and a build from before) reads that one. LOAD puts the picked banks into the
+// kit's; WHOLE KIT puts each into its own bank and empties the kit's others.
+void bank_sets() {
+    auto project = std::make_unique<Project>();
+    auto& kit = project->tracks[1];
+    kit.engine = EngineKind::Sampler;
+    for (unsigned s = 0; s < 3; ++s) {
+        std::snprintf(project->samples.edit(s).path, sizeof(SampleRef::path), "Samples/Hit %u.wav", s);
+        project->samples.edit(s).frames = 44100;
+    }
+    kit.pads[0].sample = 0;                                           // bank A
+    kit.pads[bank_pads + 3].sample = 1; kit.pads[bank_pads + 3].colour = 0x00FF00; // bank B
+    kit.pads[2 * bank_pads + 15].sample = 2;                          // bank C
+    auto set = banks_of(*project, 1, 0b10111, "Drums");               // E is empty: left out
+    CHECK(set.banks.size() == 3 && set.banks[0].from == 0 && set.banks[1].from == 1 && set.banks[2].from == 2);
+    auto file = save_banks(set);
+    BankSet back;
+    CHECK(load_banks(file, back) && back.banks.size() == 3 && std::string(back.name) == "Drums");
+    const auto& b = back.banks[1].bank;
+    CHECK(back.banks[1].from == 1 && b.used() == 1 && b.pads[3].colour == 0x00FF00 &&
+          std::string(b.samples[b.pads[3].sample % b.samples.size()].path) == "Samples/Hit 1.wav");
+    CHECK(back.banks[2].from == 2 && back.banks[2].bank.pads[15].used() && std::string(back.banks[2].bank.name) == "Drums");
+    BankFile first;
+    CHECK(load_bank(file, first) && first.used() == 1 && first.pads[0].used()); // as a build from before reads it
+    BankSet old; // a one-bank file from before: one entry, from bank A
+    CHECK(load_banks(save_bank(bank_of(*project, 1, 1, "Old")), old) && old.banks.size() == 1 && old.banks[0].from == 0 &&
+          old.banks[0].bank.pads[3].used());
+    auto cut = file;
+    cut.resize(cut.size() - 3);
+    CHECK(!load_banks(cut, back) && back.banks.size() == 3);
+    CHECK((bank_set_pads(set) == std::array<uint8_t, sampler_banks> {1, 1, 1, 0, 0, 0, 0, 0}));
+
+    // LOAD: the file's C into the kit's A, its B into H; the kit's D stays.
+    auto into = std::make_unique<Track>();
+    into->engine = EngineKind::Sampler;
+    into->pads[3 * bank_pads].sample = 5; // bank D
+    into->pads[7].sample = 5;             // bank A: emptied, C's bank replaces all sixteen
+    int next = 10;
+    auto slot_for = [&](const SampleRef&) { return next++; };
+    auto r = import_banks(back, {2, -1, -1, -1, -1, -1, -1, 1}, false, *into, slot_for);
+    CHECK(r.pads == 2 && !r.missing);
+    CHECK(into->pads[15].used() && !into->pads[7].used() && into->pads[7 * bank_pads + 3].used() && into->pads[3 * bank_pads].used());
+    // WHOLE KIT: A, B and C into their own banks, D and H emptied.
+    r = import_banks(back, {}, true, *into, slot_for);
+    CHECK(r.pads == 3 && into->pads[0].used() && !into->pads[15].used() && into->pads[bank_pads + 3].used() &&
+          into->pads[2 * bank_pads + 15].used() && !into->pads[3 * bank_pads].used() && !into->pads[7 * bank_pads + 3].used());
+}
+
+// Audio Recall's length (Settings' Recall length): a longer ring made off the audio thread and taken at the next block,
+// nothing from before it recalled and no frame of the ring let go copied out of the new one; a rate it was not made for
+// leaves it short until another is made. The host's RecallMix keeps the mix in it whatever the source, so the source
+// an audio track's monitored input takes does not start it again.
+void recall_lengths() {
+    const float was = dsp::device_rate.load();
+    dsp::device_rate.store(44100.0f);
+    {
+        SamplingPrefs prefs;
+        CHECK(prefs.recall_seconds() == 25);
+        prefs.length = 9;
+        prefs.clamp();
+        CHECK(prefs.recall_seconds() == 240 && std::string(recall_grab_name(RecallGrab::Whole)) == "Whole");
+    }
+    auto ring = std::make_unique<RecallRing>();
+    std::vector<float> l(128), r(128);
+    uint64_t made = 0;
+    auto feed = [&](uint32_t frames) {
+        for (uint32_t done = 0; done < frames; done += 128) {
+            for (unsigned f = 0; f < 128; ++f) { l[f] = float(made + f); r[f] = -l[f]; }
+            ring->write(l.data(), r.data(), 128);
+            made += 128;
+        }
+    };
+    CHECK(ring->seconds() == 25 && ring->wants(25) == 0 && ring->wants(60) == uint64_t(61) * 44100 * 8);
+    feed(44100);
+    const uint64_t before = ring->written();
+    CHECK(ring->make(60) && !ring->make(120)); // one at a time
+    CHECK(ring->seconds() == 25 && ring->wants(60) == 0); // on its way
+    feed(128);
+    CHECK(ring->seconds() == 60 && ring->filled() == 128);
+    std::vector<float> cl(70 * 44100), cr(70 * 44100);
+    CHECK(!ring->copy(before - 128, 256, cl.data(), cr.data())); // the old ring's frames are not in the new one
+    CHECK(!ring->make(120)); // the old one not freed yet
+    ring->tidy();
+    feed(62 * 44100);
+    CHECK(ring->filled() == 60 * 44100);
+    CHECK(ring->copy_last(60 * 44100, cl.data(), cr.data()));
+    CHECK(cl[60 * 44100 - 1] == float(made - 1) && cl[0] == float(made - 60 * 44100) && cr[0] == -cl[0]);
+    CHECK(ring->copy(made - 1000, 1000, cl.data(), cr.data()) && cl[999] == float(made - 1));
+    CHECK(!ring->copy(made - 61 * 44100, 1000, cl.data(), cr.data())); // older than its length
+    // Back to 25 s: a ring of its own, at this rate.
+    CHECK(ring->wants(25) == uint64_t(26) * 44100 * 8 && ring->make(25));
+    feed(128);
+    ring->tidy();
+    CHECK(ring->seconds() == 25 && ring->wants(25) == 0);
+    // 96 kHz: that ring holds 26 s at 44.1 kHz, so less than 25 s now, until one is made for the rate.
+    ring->set_rate(96000);
+    feed(30 * 96000);
+    CHECK(ring->filled() == 26 * 44100 - 96000 && ring->wants(25) == uint64_t(26) * 96000 * 8);
+    CHECK(ring->make(25));
+    feed(128);
+    ring->tidy();
+    feed(30 * 96000);
+    CHECK(ring->filled() == 25 * 96000 && ring->wants(25) == 0);
+    // A print host's ring: none made.
+    RecallRing lean(false);
+    CHECK(lean.wants(240) == 0 && !lean.make(240) && lean.filled() == 0);
+    dsp::device_rate.store(44100.0f);
+
+    // The host: the rear inputs at a quarter, the mix silent but for them.
+    auto project = std::make_unique<Project>();
+    auto bank = std::make_unique<PatternBank>();
+    auto host = std::make_unique<EngineHost>();
+    host->load(*project, *bank);
+    std::vector<int32_t> out(256), in(256);
+    for (unsigned f = 0; f < 128; ++f) in[2 * f] = in[2 * f + 1] = int32_t(0.25f * std::sin(2 * 3.14159265f * float(f) / 32) * 2147483647.0f);
+    auto run = [&](unsigned blocks) { for (unsigned n = 0; n < blocks; ++n) host->render(out.data(), 128, 1, in.data()); };
+    auto ring_peak = [&]() {
+        std::vector<float> pl(1280), pr(1280);
+        CHECK(host->recall().copy_last(1280, pl.data(), pr.data()));
+        float most = 0;
+        for (float v : pl) most = std::max(most, std::fabs(v));
+        return most;
+    };
+    host->send({Command::Type::RecordSource, uint8_t(InputSource::Rear)});
+    run(20);
+    CHECK(std::fabs(ring_peak() - 0.25f) < 0.01f); // the source
+    host->send({Command::Type::RecallMix, 0, 0, 0, 1});
+    run(1);
+    CHECK(host->recall().filled() == 128); // the mix is another source
+    run(20);
+    CHECK(ring_peak() < 1e-4f); // the input not monitored: not in the mix
+    host->send({Command::Type::Monitor, 0, 0, 0, 1});
+    run(20);
+    CHECK(std::fabs(ring_peak() - 0.25f * 0.7071f) < 0.01f); // monitored: in the mix, at a centred pad's pan law
+    // Another input (an audio track's), then Resample itself: still the mix, never started again.
+    const uint32_t kept = host->recall().filled();
+    host->send({Command::Type::RecordSource, uint8_t(InputSource::RearL)});
+    run(1);
+    host->send({Command::Type::RecordSource, uint8_t(InputSource::Resample)});
+    run(1);
+    CHECK(host->recall().filled() == kept + 256);
+    host->send({Command::Type::RecallMix, 0, 0, 0, 0}); // Resample is the mix either way
+    run(1);
+    CHECK(host->recall().filled() == kept + 384);
+    host->send({Command::Type::RecordSource, uint8_t(InputSource::Rear)});
+    run(1);
+    CHECK(host->recall().filled() == 128);
+    dsp::device_rate.store(was);
+    std::puts("recall lengths ok");
+}
+
+// The stock MPC Sample's Flex Beat (engine/flex_shapes.h; sample-purist reference/session-1/FINDINGS.md, "Flex Beat"):
+// its shapes' envelopes, a pad taking over at the next bar, One Shot for one bar, Mix, Quantize off.
+// A pad's sound as the stock MPC Sample app plays it (engine/stock_pad.h; sample-purist reference/session-1/FINDINGS.md,
+// "A pad's sound"): the filter's impulse responses as its takes have them (each within -80 dB of the take), the
+// envelope's 64-frame steps and curves, the balance and the kit's straight gain, the End frame, the file sections.
+void stock_pad_sound() {
+    using namespace melodee::stock;
+    auto ir = [](FilterKind kind, float cutoff, float reso, std::initializer_list<float> want) {
+        Filter f;
+        f.start(kind, cutoff, reso, 44100.0f);
+        bool ok = true;
+        unsigned n = 0;
+        for (float w : want) {
+            float l = n == 0 ? 1.0f : 0.0f, r = l;
+            f.process(l, r);
+            ok = ok && std::fabs(l - w) < 2e-6f && l == r;
+            ++n;
+        }
+        return ok;
+    };
+    CHECK(ir(FilterKind::Classic, 1.0f, 0.0f, {0.0f, 1.18203139f, -0.251700789f, 0.0665771365f, -0.00287970551f, 0.00293929549f}));
+    CHECK(ir(FilterKind::Lp2, 64 / 127.0f, 0.0f, {0.0f, 0.00400376972f, 0.0101439413f, 0.0156552605f, 0.0203564968f}));
+    CHECK(ir(FilterKind::Hp2, 64 / 127.0f, 32 / 127.0f, {0.490409821f, 0.21304518f, 0.0800989494f, 0.0110006966f, -0.0258297175f}));
+    CHECK(ir(FilterKind::Lp4, 1.0f, 0.0f, {0.0f, 0.0f, 1.35734463f, -0.431807339f, 0.084090434f, -0.00965402089f})); // Knob FX's LP Filter
+    CHECK(ir(FilterKind::Hp4, 32 / 127.0f, 0.0f, {0.988579869f, -0.0394479558f, -0.0413961112f, -0.0418621488f}));
+    CHECK(ir(FilterKind::Bp2, 64 / 127.0f, 0.0f, {0.0221166499f, 0.0695366338f, 0.0625667125f, 0.0535325296f}));
+    CHECK(ir(FilterKind::Bp4, 96 / 127.0f, 32 / 127.0f, {0.0f, 0.103039213f, 0.163648471f, 0.0977009982f, -0.038383849f}));
+    CHECK(ir(FilterKind::Hp1, 0.29f, 0.0f, {0.989548087f, -0.0206853412f, -0.0202529393f, -0.019829575f}));
+    // The file's other types (the stock app's two-channel FilterS80 functions run on an impulse).
+    CHECK(kind_of_type(1) == FilterKind::Lp1 && kind_of_type(6) == FilterKind::Hp1 && kind_of_type(22) == FilterKind::Bb8);
+    CHECK(kind_of_type(29) == FilterKind::Classic && kind_of_type(23) == FilterKind::Off && kind_of_type(0) == FilterKind::Off);
+    CHECK(ir(FilterKind::Lp1, 0.5f, 0.0f, {0.0861133561f, 0.0786978453f, 0.071920909f, 0.0657275617f, 0.0600675382f}));
+    CHECK(ir(FilterKind::Lp6, 0.5f, 0.25f, {0.0f, 0.0f, 0.0f, 5.48172565e-08f, 5.82949269e-07f}));
+    CHECK(ir(FilterKind::Hp8, 0.4f, 0.5f, {0.968794107f, -0.108295783f, -0.114094391f, -0.115350626f, -0.114076138f}));
+    CHECK(ir(FilterKind::Bp6, 0.6f, 0.3f, {0.0f, 0.000329122064f, 0.00370176323f, 0.00974686537f, 0.0169678014f}));
+    CHECK(ir(FilterKind::Bs2, 0.5f, 0.5f, {0.494729161f, 0.231826678f, 0.106083646f, 0.0436642841f, 0.0129725551f}));
+    CHECK(ir(FilterKind::Bb2, 0.5f, 0.5f, {0.522401094f, 0.327236652f, 0.205394492f, 0.142551795f, 0.108929142f}));
+    CHECK(ir(FilterKind::Bs8, 0.6f, 0.2f, {0.854507685f, -0.401992172f, -0.280358255f, -0.166430593f, -0.073493354f}));
+    CHECK(std::fabs(table_at(filter_tables(44100.0f).two_pole, 1.0f) - 1.7273485f) < 1e-5f); // 20 kHz
+    // The envelope: worked out at the end of each 64 frames, a straight line there (attack 64: 0.018961 at frame 64).
+    const float t64 = envelope_frames(64 / 127.0f, 44100.0f);
+    CHECK(std::fabs(t64 - 7954.73f) < 0.05f);
+    dsp::Envelope env;
+    dsp::Envelope::Shape shape;
+    shape.stock = {true, 0, t64, envelope_frames(10 / 127.0f, 44100.0f), 0, 0};
+    env.gate(true);
+    std::vector<float> got;
+    for (unsigned f = 0; f < 9000 && env.active(); ++f) got.push_back(env.next(shape));
+    CHECK(got[0] == 0.0f && std::fabs(got[32] - 0.5f * rise(64 / t64)) < 1e-6f && std::fabs(got[64] - rise(64 / t64)) < 1e-6f);
+    CHECK(std::fabs(rise(64 / t64) - 0.018961f) < 2e-6f);
+    // Attack over at the tick past its time (8000), the decay from the next: 64 frames on it is fall(64 / its time).
+    CHECK(got[8000] == 1.0f && std::fabs(got[8064] - fall(64 / envelope_frames(10 / 127.0f, 44100.0f))) < 1e-6f);
+    CHECK(got.size() < 8400 && !env.active());
+    // Decay from the end: once fewer frames are left than its time (71.8 for 6), from the next 64 frames.
+    shape.stock = {true, 1, 0, envelope_frames(6 / 127.0f, 44100.0f), 0, 1000};
+    env.gate(true);
+    got.clear();
+    for (unsigned f = 0; f < 1100; ++f) got.push_back(env.next(shape));
+    CHECK(got[0] == 1.0f && got[959] == 1.0f && got[960] == 1.0f && got[961] < 1.0f && got[1023] > 0.03f && got[1088] == 0.0f);
+    // Note On: let go at frame 100, the release (0: 1 ms) from frame 128.
+    shape.stock = {true, 2, envelope_frames(1 / 127.0f, 44100.0f), 0, envelope_frames(0, 44100.0f), 0};
+    env.gate(true);
+    got.clear();
+    for (unsigned f = 0; f < 300; ++f) {
+        if (f == 100) env.gate(false);
+        got.push_back(env.next(shape));
+    }
+    CHECK(std::fabs(got[1] - 1 / 64.0f) < 1e-6f && got[64] == 1.0f && got[127] == 1.0f && got[129] < 1.0f && got[192] == 0.0f);
+    // A kit pad: the balance (L25: right at half), the kit's level 100 as 0.7079, a Note On held to its End frame.
+    dsp::device_rate.store(44100.0f);
+    SampleData data;
+    data.frames = 1000; data.left.assign(1000, 0.5f); data.right.assign(1000, 0.5f);
+    SamplerEngine::Table table {};
+    table[0] = &data;
+    SamplerEngine engine;
+    engine.set_samples(&table);
+    engine.set_stock(true);
+    engine.set_param(sampler::Level, 100);
+    PadSound pad;
+    pad.sample = 0; pad.start = 0; pad.end = 999; pad.play = PadPlay::Gate; pad.attack = 0; pad.pan = -25;
+    engine.set_pad(0, pad);
+    engine.note_on(int(sampler_first_note), 127);
+    std::vector<float> l(1100, 0.0f), r(1100, 0.0f);
+    for (unsigned at = 0; at < 1100; at += 100) engine.render_stereo(l.data() + at, r.data() + at, 100);
+    CHECK(std::fabs(l[500] - 0.5f * 0.70794576f) < 1e-6f && std::fabs(r[500] - 0.25f * 0.70794576f) < 1e-6f);
+    CHECK(l[998] != 0.0f && l[999] == 0.0f); // [Start, End): 999 frames
+    // The stock app's one-pole high pass on a pad and its Knob FX insert through Melodee's project file.
+    auto project = std::make_unique<Project>();
+    auto bank = std::make_unique<PatternBank>();
+    project->samples.edit(0) = SampleRef {};
+    std::snprintf(project->samples.edit(0).path, sizeof(SampleRef::path), "%s", "a.wav");
+    project->tracks[0].engine = EngineKind::Sampler;
+    project->tracks[0].pads[3].sample = 0; project->tracks[0].pads[3].stock_type = 6; project->tracks[0].pads[5].sample = 0; project->tracks[0].pads[5].stock_type = 23;
+    project->tracks[0].pads[4].sample = 0; project->tracks[0].pads[4].stock_direct = true;
+    project->stock_knob.on = true; project->stock_knob.fx = 8; project->stock_knob.bypass = true;
+    project->stock_knob.values[0] = 0.5f; project->stock_knob.values[1] = 0.3f;
+    project->stock_comp.on = true; project->stock_comp.insert_off = true;
+    project->stock_comp.values = {0.7f, 0.2f, 0.25f, 0.0f, 1.0f, 0.0f};
+    // A value between steps (velocitySensitivity 0.5: 63.5 / 127) plays as the file has it, shows step 64.
+    set_stock_step(project->tracks[0].pads[3], StockValue::VelSense, 64);
+    project->tracks[0].pads[3].step_parts[size_t(StockValue::VelSense)] = -128;
+    CHECK(std::fabs(pad_amount(project->tracks[0].pads[3], StockValue::VelSense) - 50.0f) < 1e-4f);
+    CHECK(stock_step(project->tracks[0].pads[3], StockValue::VelSense) == 64);
+    auto back = std::make_unique<Project>();
+    auto back_bank = std::make_unique<PatternBank>();
+    CHECK(load_project(save_project(*project, *bank), *back, *back_bank).empty());
+    CHECK(back->tracks[0].pads[3].stock_type == 6 && !back->tracks[0].pads[3].stock_direct && !back->tracks[0].pads[2].stock_type);
+    CHECK(back->tracks[0].pads[4].stock_direct && !back->tracks[0].pads[4].stock_type && back->tracks[0].pads[5].stock_type == 23);
+    CHECK(back->stock_knob == project->stock_knob && back->stock_knob.freq() == 0.5f && back->stock_knob.res() == 0.3f);
+    CHECK(back->stock_comp == project->stock_comp);
+    CHECK(back->tracks[0].pads[3].step_parts[size_t(StockValue::VelSense)] == -128 && back->tracks[0].pads[3].steps[size_t(StockValue::VelSense)] == 64);
+    set_stock_step(back->tracks[0].pads[3], StockValue::VelSense, 65); // turned: on its step
+    CHECK(back->tracks[0].pads[3].step_parts[size_t(StockValue::VelSense)] == 0);
+    auto plain = std::make_unique<Project>(), none = std::make_unique<Project>();
+    CHECK(load_project(save_project(*plain, *bank), *none, *back_bank).empty() && !none->stock_knob.on && !none->stock_comp.on); // Melodee's: none
+    // The LP Filter's state in stock's blank project: Freq 1, Res 0.
+    float freq = 0, res = 1;
+    CHECK(mpc_state_float("75.AMjUSA....P.C..........................A.........XjbkEG...3OC.........fTkMG.......kTEMUQT4TPMUT.....", "Freq", freq) && freq == 1.0f);
+    CHECK(mpc_state_float("75.AMjUSA....P.C..........................A.........XjbkEG...3OC.........fTkMG.......kTEMUQT4TPMUT.....", "Res", res) && res == 0.0f);
+    std::printf("stock pad sound ok\n");
+}
+
+void stock_flex_shapes() {
+    CHECK(std::string(stock_flex_shape(0).name) == "Empty" && std::string(stock_flex_shape(1).name) == "Snare Repeat");
+    CHECK(std::string(stock_flex_shape(7).name) == "Rewind" && std::string(stock_flex_shape(15).name) == "Gate");
+    const auto& snare = stock_flex_shape(1);
+    // Holds: the value before a breakpoint until it comes (Snare Repeat plays 1, 1.75 and 2.5 quarters back).
+    CHECK(flex_envelope(snare.time, snare.time_count, 1.99) == 1.0f && flex_envelope(snare.time, snare.time_count, 2.0) == 0.875f);
+    CHECK(flex_envelope(snare.time, snare.time_count, 3.0) == 0.78125f && flex_envelope(snare.time, snare.time_count, 3.9) == 0.6875f);
+    const auto& trance = stock_flex_shape(6);
+    CHECK(flex_envelope(trance.volume, trance.volume_count, 0.1) == 1.0f && flex_envelope(trance.volume, trance.volume_count, 0.2) == 0.0f);
+    CHECK(flex_envelope(trance.volume, trance.volume_count, 0.3) == 1.0f);
+    // Rev Pattern's first quarter: a straight line from 1 to 0.75 (backwards at the speed it came).
+    const auto& reverse = stock_flex_shape(14);
+    CHECK(std::fabs(flex_envelope(reverse.time, reverse.time_count, 0.5) - 0.875f) < 1e-6f);
+    // Rewind's curve: from 1 to 0 over the bar, fast first (the stock app's curve 7 at tension 0.5).
+    const auto& rewind = stock_flex_shape(7);
+    const float r1 = flex_envelope(rewind.time, rewind.time_count, 1.0), r2 = flex_envelope(rewind.time, rewind.time_count, 2.0);
+    CHECK(r1 > 0.45f && r1 < 0.48f && r2 > 0.24f && r2 < 0.28f && flex_envelope(rewind.time, rewind.time_count, 3.999) < 0.01f);
+
+    // Played: a quarter of 1000 frames at 44.1 kHz, a bar of 4. Snare Repeat picked in bar 0 with Quantize on plays bar
+    // 1: x 2-2.75 plays from a quarter back, the envelope 55.5 frames ahead of the notes.
+    auto signal = [](int64_t n) { return float(std::sin(double(n) * 0.0123) * 0.5 + std::sin(double(n) * 0.00071) * 0.3); };
+    const double quarter = 1000;
+    auto run = [&](FlexShapes& fx, int64_t frames, std::vector<float>& out, int64_t pick_at, unsigned pad) {
+        out.assign(size_t(frames), 0);
+        std::vector<float> l(64), r(64);
+        for (int64_t at = 0; at < frames; at += 64) {
+            for (int64_t i = 0; i < 64; ++i) { l[size_t(i)] = r[size_t(i)] = signal(at + i); }
+            if (at == pick_at) fx.pick(pad);
+            fx.process(l.data(), r.data(), 64, true, double(at) / quarter, quarter, 4, 44100);
+            for (int64_t i = 0; i < 64 && at + i < frames; ++i) out[size_t(at + i)] = l[size_t(i)];
+        }
+    };
+    {
+        FlexShapes fx;
+        std::vector<float> out;
+        run(fx, 13000, out, 1024, 1);
+        for (int64_t n : {200, 3000, 4500, 5900}) CHECK(out[size_t(n)] == signal(n));                 // bar 0, and bar 1 before x 2
+        for (int64_t n : {6100, 6500, 6600}) CHECK(std::fabs(out[size_t(n)] - signal(n - 1000)) < 1e-6f); // a quarter back
+        for (int64_t n : {7100, 7400}) CHECK(std::fabs(out[size_t(n)] - signal(n - 1750)) < 1e-4f);        // 1.75 quarters (between frames)
+        for (int64_t n : {7600, 7900}) CHECK(std::fabs(out[size_t(n)] - signal(n - 2500)) < 1e-6f);       // 2.5
+        for (int64_t n : {8100, 9000, 12000}) CHECK(out[size_t(n)] == signal(n));                      // One Shot: bar 2 as it comes
+        CHECK(fx.sounding() == 0);
+    }
+    {
+        FlexShapes fx; // Loop: every bar on; Mix 50: half as it comes, half the shape
+        fx.set_loop(true);
+        fx.set_mix(50);
+        std::vector<float> out;
+        run(fx, 13000, out, 1024, 1);
+        for (int64_t n : {6500, 10500}) CHECK(std::fabs(out[size_t(n)] - 0.5f * (signal(n) + signal(n - 1000))) < 1e-6f);
+        CHECK(fx.sounding() == 1);
+    }
+    {
+        FlexShapes fx; // Quantize off: at once, at its place in the bar (Snare Repeat's x 2.0-2.75 in bar 0)
+        fx.set_quantize(false);
+        std::vector<float> out;
+        run(fx, 5000, out, 1024, 1);
+        CHECK(std::fabs(out[2500] - signal(1500)) < 1e-6f && out[4500] == signal(4500));
+    }
+    {
+        FlexShapes fx; // stopped: nothing changes; a pad picked in One Shot is dropped
+        std::vector<float> l(64, 0.25f), r(64, 0.25f);
+        fx.pick(6);
+        fx.process(l.data(), r.data(), 64, false, 0, quarter, 4, 44100);
+        CHECK(l[10] == 0.25f && fx.sounding() == 0);
+    }
+}
+
+// The stock app's Flex Beat Player state (shell/mpc_effect_state.h): JUCE's base64 and XML numbers, the values read and
+// written as the stock app 1.4.0.8 wrote them (Mix 50 % "0.5", 76 % "0.7599999904632568", pad 7 in Loop "0.4375", pad 2 in
+// One Shot "0.03125", every slot's play_mode).
+// The stock app's Compressor (engine/stock_comp.h): its insert's state read and written, its page's values, and its
+// sound at every stock project's values: below the threshold only the saturator mixed in (0.77 dB down), above it the
+// gain taken and the makeup back to the peak's level within half a second.
+void stock_compressor() {
+    // The state as every stock 1.4.0.8 project has it.
+    const std::string state = "119.AMjUSA....vPuw1axAxPu0FbxU1by8lb................................................................A....X....f9IbzO5QSJ+rsgA5C.................PIUQSUDUNETSEE.....";
+    std::array<float, 6> v {};
+    CHECK(read_color_compressor_state(state, v));
+    const stock::CompValues d;
+    CHECK(v[0] == d.attack && v[1] == d.release && v[2] == d.amount && v[3] == 0 && v[4] == 0 && v[5] == 0);
+    CHECK(write_color_compressor_state(state, v) == state);
+    std::array<float, 6> w = v;
+    w[2] = 1.0f; w[5] = 1.0f;
+    const std::string written = write_color_compressor_state(state, w);
+    std::array<float, 6> back {};
+    CHECK(read_color_compressor_state(written, back) && back == w && written.size() == state.size());
+    CHECK(!read_color_compressor_state("12.AAAA", back) && write_color_compressor_state("x", w).empty());
+    // The page's values at the defaults: 80 ms, 180 ms, 40 %.
+    CHECK(std::fabs(stock::comp_attack_ms(d.attack) - 80.0f) < 0.01f && std::fabs(stock::comp_release_ms(d.release) - 180.0f) < 0.01f);
+    CHECK(std::fabs(stock::comp_amount_percent(d.amount) - 40.0f) < 0.01f && stock::comp_boost_percent(0) == 0);
+    // A quiet sine: the saturator alone.
+    stock::ColorCompressor comp;
+    comp.set(d);
+    comp.prepare(44100, stock::ColorCompressor::block);
+    std::vector<float> l(44100), r(44100);
+    for (size_t n = 0; n < l.size(); ++n) l[n] = r[n] = 0.1f * std::sin(float(n) * 0.1424758f);
+    const std::vector<float> in = l;
+    comp.process(l.data(), r.data(), unsigned(l.size()));
+    double num = 0, den = 0;
+    for (size_t n = 22050; n < l.size(); ++n) { num += double(l[n]) * in[n]; den += double(in[n]) * in[n]; }
+    CHECK(std::fabs(20 * std::log10(num / den) + 0.77) < 0.02 && l == r && comp.gain_now() == 1.0f);
+    // A loud one: the gain taken, the makeup brings the level back up.
+    std::vector<float> loud(44100 * 2), loud_r;
+    for (size_t n = 0; n < loud.size(); ++n) loud[n] = 0.9f * std::sin(float(n) * 0.1424758f);
+    loud_r = loud;
+    comp.process(loud.data(), loud_r.data(), unsigned(loud.size()));
+    CHECK(comp.gain_now() < 0.5f);
+    float peak = 0;
+    for (size_t n = loud.size() - 4410; n < loud.size(); ++n) peak = std::max(peak, std::fabs(loud[n]));
+    CHECK(peak > 0.7f && peak < 1.0f);
+    // Bypass: untouched.
+    stock::CompValues off = d;
+    off.bypass = 1;
+    comp.set(off);
+    std::vector<float> same = in, same_r = in;
+    comp.process(same.data(), same_r.data(), unsigned(same.size()));
+    CHECK(same == in);
+}
+
+// The stock app's Knob FX list (engine/stock_knob_fx.h, stock run kf): its 28 effects, each insert's state as the stock
+// app writes it (an AIR effect's, a list of named values and JUCE's XML), the cards' text at the values read on its
+// screen, the entries sharing AIR Reverb told apart, and the filters' frequencies as the pad filter's cutoff.
+void stock_knob_fx_list() {
+    CHECK(std::string(stock_knob_fx(0).name) == "Delay" && std::string(stock_knob_fx(27).name) == "Tape Emulator");
+    CHECK(std::string(stock_knob_fx(stock_knob_fx_lp).plugin) == "LP Filter" && std::string(stock_knob_fx(6).short_name) == "Reverb Lrg");
+    // The stock app's own writes: Delay (AIR), Tape Delay (named values), Sample Delay (XML), K1-K3 and Shift + K1-K3 at
+    // CC 32, 64, 96, 16, 80, 112 written into the state it writes when the effect is picked.
+    const std::string set[3] {
+        "135.AMjUSA....PPIIEHDUFagkG.........................................................................A....n........nO35QA9....7C...vOtdTH+.........vO.....35Qg8CWOJzO..kTEMUQT4TPMUT.....",
+        "233.AMjUSA....P.L.........................fA.........Pjb4cUYzw0iB8iA.........XTYkQlXqA...7SA.........fTYgQVL...f+T..........HUVXjIC.....E..........RkEFYy.....PA.........fTYgQFM.....P..........REVav45Qg7iA.........LEbxUVXj45Qg8CA.........PUZsUF...nOD..........Uu4VY....+b..........W81cFwVczgqGE3C.PIUQSUDUNETSEE.....",
+        "274.AMjUSA....fUCISHxC...vyO30FafXWYxMWZu4VOhDiKvHBHk41XuQVZtcVOhTEUF0BNh7iOfvCTrU2Yo41TzEFck4COvElbg0FHoQVOhvTYlQGQkwVX4IBH1EFa0UVOh.iKwHSN4jSN4jSMxLSL1HCNzHxK9vCbgIWXsARZj0iHRk1YnQGQkwVX4IBH1EFa0UVOh.iK1HSN4jSN4jSMxLSL1HCNzHxK9vCbgIWXsARZj0iHLklaqQTYrEVdh.hcgwVck0iHv3BLh7hO7.WXxEVafjFY8HRUyU1Tg0FbrUVUtkFcyIBH1EFa0UVOh.iKvHxK9vyKPwVcmklaSQWXzUlO...TRUzTEQkSA0TQA....."};
+    const unsigned fxs[3] {0, 2, 3};
+    for (unsigned n = 0; n < 3; ++n) {
+        const unsigned fx = fxs[n];
+        std::array<float, stock_knob_values> v = stock_knob_defaults(fx), w {};
+        CHECK(write_stock_knob_state(fx, stock_knob_fx(fx).state, v) == stock_knob_fx(fx).state);
+        CHECK(read_stock_knob_state(fx, set[n], w));
+        CHECK(write_stock_knob_state(fx, stock_knob_fx(fx).state, w) == set[n]);
+    }
+    std::array<float, stock_knob_values> v = stock_knob_defaults(0);
+    CHECK(std::fabs(v[0] - 0.44f) < 1e-6f && v[1] == 1.0f && stock_knob_param(0, 0) == 0 && stock_knob_param(0, 2) == 9);
+    // The values the knobs set: hundredths of the CC.
+    CHECK(stock_knob_from_cc(0, 0, 32) == 0.25f && stock_knob_from_cc(0, 1, 16) == 0.13f && stock_knob_from_cc(0, 2, 127) == 1.0f);
+    // The cards as the stock app shows them.
+    CHECK(stock_knob_text(0, 0, 0.5f) == "2/4T" && stock_knob_text(0, 4, 0.25f) == "2.11 kHz" && stock_knob_text(0, 3, 0.5f) == "Off");
+    CHECK(stock_knob_text(8, 0, 0.5f) == "448" && stock_knob_text(9, 0, 0.5f) == "664" && stock_knob_text(10, 1, 0.5f) == "3.8");
+    CHECK(stock_knob_text(12, 2, 0.76f) == "1.91 s" && stock_knob_text(18, 5, 0.25f) == "-24.1 dB" && stock_knob_text(16, 0, 0.25f) == "1x12\"");
+    CHECK(stock_knob_text(14, 0, 0.76f) == "+52 %" && stock_knob_text(1, 1, 0.76f) == "76 %" && stock_knob_text(4, 0, 0.5f) == "62 ms");
+    CHECK(stock_knob_label(3, 2) == "-" && stock_knob_param(3, 3) == stock_knob_param(3, 0) && stock_knob_label(11, 3) == "Ratio");
+    // AIR Reverb's three entries told apart by the values no knob turns.
+    for (unsigned fx : {4u, 5u, 6u}) CHECK(stock_knob_fx_index("AIR Reverb", stock_knob_fx(fx).state) == int(fx));
+    CHECK(stock_knob_fx_index("LP Filter", stock_knob_fx(9).state) == 9 && stock_knob_fx_index("Nothing", "") == -1);
+    // The filters: LP's Freq 1 the pad filter's top, 0.5 its 664 Hz; HP's 0.5 448 Hz; the others none.
+    CHECK(stock_knob_cutoff(9, 1.0f) == 1.0f && std::fabs(stock_knob_cutoff(9, 0.5f) - 0.5068988f) < 1e-5f);
+    CHECK(std::fabs(stock_knob_cutoff(8, 0.5f) - 0.4498283f) < 1e-5f && stock_knob_filter_type(8) == 7 && stock_knob_filter_type(0) == 0);
+    std::printf("stock knob fx ok\n");
+}
+
+// The stock app's Pad FX (shell/mpc_effect_state.h Trigger FX, engine/pad_fx_info.h): values read and written, the
+// knobs' CC as the stock app keeps them, its cards' text and Melodee's values (stock run p7, CC 0 / 32 / 64 / 127).
+void stock_pad_fx_values() {
+    const std::string xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?> <PluginState><param id=\"Half Speed Latch\" value=\"0.0\"/>"
+        "<param id=\"Half Speed 1\" value=\"0.5\"/><param id=\"Half Speed 2\" value=\"1.0\"/><param id=\"Half Speed 3\" value=\"0.5\"/>"
+        "<param id=\"Beat Repeat 1\" value=\"0.5714285969734192\"/><param id=\"Beat Repeat 2\" value=\"0.0\"/>"
+        "<param id=\"Beat Repeat 3\" value=\"0.5\"/></PluginState>";
+    std::vector<uint8_t> bytes {'A', 'C', 'V', 'S', 0, 0, 0, 0, 'V', 'C', '2', '!'};
+    for (unsigned b = 0; b < 4; ++b) bytes.push_back(uint8_t(xml.size() >> (8 * b)));
+    bytes.insert(bytes.end(), xml.begin(), xml.end());
+    bytes.push_back(0);
+    const std::string state = state_base64_encode(bytes);
+    TriggerFxState fx;
+    CHECK(read_trigger_fx_state(state, fx) && fx.found[0] && fx.found[12] && !fx.found[1]);
+    CHECK(fx.values[0][0] == 0.5f && fx.values[0][1] == 1.0f && fx.values[12][0] == 4.0f / 7.0f);
+    CHECK(write_trigger_fx_state(state, fx.values) == state);
+    fx.values[12][0] = stock_pad_fx_from_knob(12, 0, 32);
+    const std::string written = mpc_state_xml(write_trigger_fx_state(state, fx.values));
+    CHECK(written.find("id=\"Beat Repeat 1\" value=\"0.2857142984867096\"") != std::string::npos);
+    CHECK(stock_pad_fx_text(12, 0, stock_pad_fx_from_knob(12, 0, 64)) == "1/16" && stock_pad_fx_text(10, 0, stock_pad_fx_from_knob(10, 0, 64)) == "Tube Amp");
+    CHECK(stock_pad_fx_text(14, 1, 0.5f) == "0.00" && stock_pad_fx_text(15, 0, 0.5f) == "62 ms" && stock_pad_fx_text(2, 0, 0.5f) == "0.40 Hz");
+    CHECK(stock_pad_fx_text(13, 1, stock_pad_fx_from_knob(13, 1, 32)) == "4" && stock_pad_fx_from_knob(0, 0, 32) == 0.0f);
+    CHECK(stock_pad_fx_label(4, 1) == "-" && stock_pad_fx_label(14, 2) == "Mode" && stock_pad_fx_text(9, 0, 1.0f) == "2.00");
+    CHECK(stock_pad_fx_value(0, 0, 0.5f) == 1 && stock_pad_fx_value(1, 0, 0.5f) == 180 && stock_pad_fx_value(15, 0, 0.5f) == 63);
+    std::printf("stock pad fx ok\n");
+}
+
+void flex_beat_state() {
+    CHECK(state_xml_double(1.0) == "1.0" && state_xml_double(0.0) == "0.0" && state_xml_double(0.5) == "0.5");
+    CHECK(state_xml_double(double(0.76f)) == "0.7599999904632568" && state_xml_double(double(0.01f)) == "0.009999999776482582");
+    CHECK(state_xml_double(0.03125) == "0.03125" && state_xml_double(0.4375) == "0.4375" && state_xml_double(0.0625) == "0.0625");
+    for (size_t size : {1, 2, 3, 4, 5, 6, 119}) {
+        std::vector<uint8_t> bytes(size);
+        for (size_t i = 0; i < size; ++i) bytes[i] = uint8_t(i * 37 + 11);
+        const auto text = state_base64_encode(bytes);
+        CHECK(state_base64_decode(text) == bytes && text.size() == std::to_string(size).size() + 1 + (size * 8 + 5) / 6);
+    }
+    const std::string xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?> <SVI8 version=\"1000\"><AUTOMATIONPARAMETERS version=\"1000\">"
+        "<PARAMETER index=\"0\" name=\"Dry/Wet\" value=\"1.0\"/><PARAMETER index=\"1\" name=\"Pad\" value=\"0.009999999776482582\"/>"
+        "<PARAMETER index=\"2\" name=\"Quantize\" value=\"1.0\"/></AUTOMATIONPARAMETERS><GB><GBDECK deck=\"0\"><GBSLOT slot=\"0\">"
+        "<options><value play_mode=\"0\"/><value advance_mode=\"1\"/></options></GBSLOT><GBSLOT slot=\"1\"><options><value "
+        "play_mode=\"0\"/><value advance_mode=\"1\"/></options></GBSLOT></GBDECK></GB></SVI8>";
+    std::vector<uint8_t> bytes {'A', 'C', 'V', 'S', 0, 0, 0, 0, 'V', 'C', '2', '!'};
+    for (unsigned b = 0; b < 4; ++b) bytes.push_back(uint8_t(xml.size() >> (8 * b)));
+    bytes.insert(bytes.end(), xml.begin(), xml.end());
+    const std::string tail {'\0', '\0', '\0', 'P', 'R', 'E', 'S', 'E', 'T', 'N', 'A', 'M', 'E', '\1', '\0', '\0', '\0'};
+    bytes.insert(bytes.end(), tail.begin(), tail.end());
+    const std::string state = state_base64_encode(bytes);
+    CHECK(mpc_state_xml(state) == xml);
+    auto read = read_flex_beat_state(state);
+    CHECK(read.found && read.mix == 1 && read.quantize && !read.loop && std::fabs(read.pad - 0.01) < 1e-6);
+    const std::string loop = write_flex_beat_state(state, 50, false, true, 16);
+    const std::string loop_xml = mpc_state_xml(loop);
+    CHECK(loop_xml.find("name=\"Dry/Wet\" value=\"0.5\"") != std::string::npos && loop_xml.find("name=\"Pad\" value=\"1.0\"") != std::string::npos);
+    CHECK(loop_xml.find("name=\"Quantize\" value=\"0.0\"") != std::string::npos && loop_xml.find("play_mode=\"0\"") == std::string::npos);
+    const auto after = state_base64_decode(loop);
+    CHECK(std::string(after.end() - long(tail.size()), after.end()) == tail);
+    read = read_flex_beat_state(loop);
+    CHECK(read.mix == 0.5 && !read.quantize && read.loop && read.pad == 1.0);
+    CHECK(mpc_state_xml(write_flex_beat_state(state, 76, true, true, 7)).find("value=\"0.7599999904632568\"/><PARAMETER index=\"1\" name=\"Pad\" value=\"0.4375\"") != std::string::npos);
+    CHECK(mpc_state_xml(write_flex_beat_state(state, 100, true, false, 2)).find("name=\"Pad\" value=\"0.03125\"") != std::string::npos);
+    CHECK(mpc_state_xml(write_flex_beat_state(state, 100, true, false, 1)).find("name=\"Pad\" value=\"0.0625\"") != std::string::npos);
+    CHECK(mpc_state_xml(write_flex_beat_state(state, 100, true, false, 0)).find("name=\"Pad\" value=\"0.009999999776482582\"") != std::string::npos);
+    CHECK(write_flex_beat_state("12.notastate", 50, true, true, 2).empty());
+    // The pad picked last goes through a project file (FLXP) only when set: a SAVE compares the file's two reads.
+    auto project = std::make_unique<Project>();
+    auto bank = std::make_unique<PatternBank>();
+    const auto plain = save_project(*project, *bank);
+    project->flex.pad = 16;
+    const auto picked = save_project(*project, *bank);
+    CHECK(picked.size() > plain.size());
+    auto back = std::make_unique<Project>();
+    auto back_bank = std::make_unique<PatternBank>();
+    CHECK(load_project(picked, *back, *back_bank).empty() && back->flex.pad == 16);
+    CHECK(load_project(plain, *back, *back_bank).empty() && back->flex.pad == 0);
+}
+
+
+// The stock app's sequencer for sample-purist's Purist (reference/session-1/FINDINGS.md there, "The sequencer"): its
+// Time Correct, its RT Swing through the feel at a 1/16 grid, Step Edit's step of the nearest notes, and what SAVE
+// writes for the time signature, a length, RT Swing and the quantiser.
+void stock_sequencer() {
+    using namespace melodee::xpj;
+    { // Time Correct: the takes of the stock run, each on the last
+        Pattern p;
+        p.length = 7680;
+        Event a; a.key = 37; a.tick = 195; a.length = 156; a.velocity = 100;
+        Event b = a; b.tick = 2446;
+        p.add(a); p.add(b);
+        auto all = [](unsigned) { return true; };
+        auto ticks = [&] { return std::vector<uint32_t> {p.events[0].tick, p.events[1].tick}; };
+        stock_time_correct(p, all, 240, 50, 0);
+        CHECK((ticks() == std::vector<uint32_t> {240, 2400}));
+        stock_time_correct(p, all, 240, 75, 0);
+        CHECK((ticks() == std::vector<uint32_t> {360, 2400}));
+        stock_time_correct(p, all, 240, 50, 48);
+        CHECK((ticks() == std::vector<uint32_t> {288, 2448}));
+        stock_time_correct(p, all, 480, 50, -48);
+        CHECK((ticks() == std::vector<uint32_t> {432, 2352}));
+    }
+    { // RT Swing (the drum clip's strength) at 1/16 whatever Q is: the onsets of the stock takes t3-t6
+        set_feel_grid(sixteenth_ticks);
+        const unsigned offsets[] {0, 60, 120, 180, 240, 300, 360, 420};
+        const struct { unsigned strength; unsigned at[8]; } takes[] {
+            {100, {0, 0, 360, 360, 360, 360, 480, 480}}, {50, {0, 30, 240, 270, 300, 330, 420, 450}}, {25, {0, 45, 180, 0, 0, 0, 0, 0}}};
+        for (const auto& take : takes) {
+            Pattern p;
+            p.length = 7680;
+            p.division = Division::Eighth; // Q does not move the grid
+            p.feel.strength = uint8_t(take.strength); p.feel.swing = 75;
+            for (unsigned k = 0; k < 8; ++k) { Event e; e.key = 36; e.tick = 960 * k + offsets[k]; e.length = 240; e.velocity = 127; p.add(e); }
+            const Pattern heard = feel_pattern(p);
+            for (unsigned k = 0; k < (take.strength == 25 ? 3u : 8u); ++k) CHECK(heard.events[k].tick == 960 * k + take.at[k]);
+        }
+        set_feel_grid(0);
+    }
+    { // Step Edit's step: the notes nearest it, half a step either side
+        Pattern p;
+        p.length = 7680;
+        Event e; e.key = 38; e.tick = 5880; e.length = 240; e.velocity = 95;
+        p.add(e);
+        CHECK(step_events(p, 24, true).count == 0 && step_events(p, 25, true).count == 1);
+        CHECK(step_events(p, 24).count == 1 && step_events(p, 25).count == 0); // Melodee's: the step it starts in
+    }
+    { // SAVE: 12/8, a sequence twice as long, RT Swing 76 %, Q 1/8, Rec Quant on, Time Correct's swing 75 %
+        const std::string text =
+            "{\"version\": 31, \"data\": {\"tracks\": [{\"name\": \"Kit\", \"volume\": 1.0, \"program\": {\"type\": 0, \"mixable\": {\"volume\": 0.7}}}],"
+            "\"quantiser\": {\"enabled\": false, \"timeDivision\": 5, \"swingLevel\": 0.0},\"currentSequence\": 0,"
+            "\"sequences\": [{\"key\": 0, \"value\": {\"name\": \"Seq A01\", \"bpm\": 120.0, \"lengthBars\": 1, \"loopEndBar\": 1,"
+            "\"timeSignatureTrack\": {\"timeSignatures\": [{\"beatsPerBar\": 4, \"beatLength\": 960, \"barStart\": 0}]},"
+            "\"lengthPulses\": 3840, \"loopEndPulses\": 3840, \"trackClipMaps\": [[{\"key\": \"Kit\", \"value\": {\"endPulses\": 3840,"
+            "\"loopEndPulses\": 3840, \"eventList\": {\"events\": [], \"quantisation\": {\"version\": 1, \"pulses\": 240, \"swing\": 0.5,"
+            "\"strength\": 0.0}}, \"timeSignatureList\": {\"timeSignatures\": [{\"beatsPerBar\": 4, \"beatLength\": 960, \"barStart\": 0}]}}},"
+            "{\"key\": \"Other\", \"value\": {\"endPulses\": 3840, \"loopEndPulses\": 3840, \"timeSignatureList\": {\"timeSignatures\":"
+            "[{\"beatsPerBar\": 4, \"beatLength\": 960, \"barStart\": 0}]}}}]]}}]}}";
+        Document d;
+        CHECK(parse(text, d).empty());
+        auto before = std::make_unique<Project>();
+        auto before_patterns = std::make_unique<PatternBank>();
+        before->tracks[0].engine = EngineKind::Sampler;
+        before->stock_seq.on = true;
+        before_patterns->at[0][0].length = 3840;
+        MpcProjectMap map;
+        map.tracks[0].json = 0; map.tracks[0].kit = true; map.tracks[0].name = "Kit";
+        map.sequence[0] = 0;
+        auto after = std::make_unique<Project>(*before);
+        auto after_patterns = std::make_unique<PatternBank>(*before_patterns);
+        after->signature = 15; // 12/8
+        after->stock_seq.rec_quantize = true; after->stock_seq.swing = 75;
+        after->scene = 1;
+        auto& p = after_patterns->at[0][0];
+        p.length = 2 * after->bar_ticks();
+        p.feel.strength = 76; p.feel.swing = 75;
+        for (unsigned n = 0; n < pattern_count; ++n) after_patterns->at[0][n].division = Division::Eighth;
+        MpcSave saved;
+        save_into_mpc_project(d, map, *before, *before_patterns, *after, *after_patterns, saved);
+        Value* data = d.root.find("data");
+        Value* seq = data->find("sequences")->items[0].find("value");
+        CHECK(seq->find("lengthBars")->text == "2" && seq->find("lengthPulses")->text == "11520" && seq->find("loopEndPulses")->text == "11520");
+        CHECK(seq->find("timeSignatureTrack")->find("timeSignatures")->items[0].find("beatsPerBar")->text == "12");
+        CHECK(seq->find("timeSignatureTrack")->find("timeSignatures")->items[0].find("beatLength")->text == "480");
+        for (auto& c : seq->find("trackClipMaps")->items[0].items) {
+            CHECK(c.find("value")->find("endPulses")->text == "11520" && c.find("value")->find("loopEndPulses")->text == "11520");
+            CHECK(c.find("value")->find("timeSignatureList")->find("timeSignatures")->items[0].find("beatLength")->text == "480");
+        }
+        CHECK(seq->find("trackClipMaps")->items[0].items[0].find("value")->find("eventList")->find("quantisation")->find("strength")->text == "0.7599999904632568");
+        Value* q = data->find("quantiser");
+        CHECK(q->find("timeDivision")->text == "3" && q->find("enabled")->kind == Value::Kind::True && q->find("swingLevel")->text == "1.0");
+        CHECK(data->find("currentSequence")->text == "1");
+    }
+    CHECK(time_signatures[stock_signatures[8]].beats == 8 && time_signatures[stock_signatures[10]].beats == 10 && stock_signature_count == 13);
+    std::puts("stock sequencer ok");
+}
+
+void stock_song() {
+    using namespace melodee::xpj;
+    // The stock run's song: A01 (2 bars, 120), A05 (never made: the settings' 2 bars at 128), A03 (1 bar, 120), A01,
+    // A02 (1 bar, 100), A02.
+    auto project = std::make_unique<Project>();
+    auto bank = std::make_unique<PatternBank>();
+    project->tracks[0].engine = EngineKind::Sampler;
+    project->seq_tempo = true;
+    project->tempo = 1200;
+    const unsigned bar = project->bar_ticks();
+    auto note = [](uint32_t tick, unsigned pad) { Event e; e.tick = tick; e.key = uint8_t(sampler_first_note + pad); e.length = 240; e.velocity = 127; return e; };
+    for (unsigned n = 0; n < 8; ++n) bank->at[0][n].length = 2 * bar;
+    bank->at[0][0].length = 2 * bar; bank->at[0][1].length = bar; bank->at[0][2].length = bar;
+    for (unsigned b = 0; b < 8; ++b) bank->at[0][0].add(note(960 * b, 0));
+    for (unsigned b = 0; b < 4; ++b) bank->at[0][1].add(note(960 * b, 2));
+    bank->at[0][2].add(note(0, 1));
+    project->pattern_tempo[0] = 1200; project->pattern_tempo[1] = 1000; project->pattern_tempo[2] = 1200;
+    auto& steps = project->stock_song;
+    steps.on = true;
+    const uint8_t list[] {0, 4, 2, 0, 1, 1};
+    for (auto s : list) steps.steps[steps.count++] = s;
+    CHECK(stock_step_bar(*project, *bank, 0) == 0 && stock_step_bar(*project, *bank, 2) == 4 && stock_step_bar(*project, *bank, 6) == 9);
+    CHECK(stock_step_at(*project, *bank, 3) == 1 && stock_step_at(*project, *bank, 8) == 5 && stock_step_at(*project, *bank, 9) == -1);
+    CHECK(stock_song_lay(*project, *bank, 1280) == 6);
+    const Song& song = project->song;
+    CHECK(song.count == 6 && song.length() == 9 && song.clips[1].muted && song.clips[1].bars == 2 && !song.clips[2].muted);
+    CHECK(song.tempo.count == 4 && song.tempo.points[1].bar == 2 && song.tempo.points[1].tempo == 1280 && song.tempo.points[2].bar == 4
+          && song.tempo.points[3].bar == 7 && song.tempo.points[3].tempo == 1000);
+    project->seq_tempo = false; // BPM: GBL: one tempo, the project's
+    CHECK(stock_song_lay(*project, *bank, 1280) == 6 && project->song.tempo.empty());
+    project->seq_tempo = true;
+    // Export > Sequence: the lowest free number, notes end to end, a tempo change at each step's start.
+    CHECK(stock_song_target(*project, *bank) == 3);
+    std::array<Pattern, track_count> made;
+    bool cut = true;
+    CHECK(stock_song_sequence(*project, *bank, 1280, made, cut) && !cut);
+    const Pattern& m = made[0];
+    CHECK(m.length == 9 * bar && m.events.size() == 8 + 1 + 8 + 4 + 4);
+    CHECK(m.tempos.size() == 6 && m.tempos[1].tick == 2 * bar && m.tempos[1].tempo == 1280 && m.tempos[5].tick == 8 * bar && m.tempos[5].tempo == 1000);
+    CHECK(m.events[8].tick == 4 * bar && pattern_tempo_at(m, 7 * bar + 5) == 1000 && pattern_tempo_at(m, 0) == 1200);
+    // Through the project file.
+    bank->at[0][3] = m;
+    project->stock_song.from_song[0] |= 1u << 3;
+    auto back = std::make_unique<Project>();
+    auto back_bank = std::make_unique<PatternBank>();
+    CHECK(load_project(save_project(*project, *bank), *back, *back_bank).empty());
+    CHECK(back->stock_song == project->stock_song && back->stock_song.made_from_song(3) && back_bank->at[0][3].tempos == m.tempos);
+    // SAVE: the steps as the first song's items, the made sequence named after the song with its tempo events and the
+    // step marks in every clip, as the stock app's Export > Sequence writes them.
+    const std::string text =
+        "{\"version\": 31, \"data\": {\"tracks\": [{\"name\": \"Kit\", \"program\": {\"type\": 0}}, {\"name\": \"Out 1/2\", \"program\": {\"type\": 9}}],"
+        "\"sequences\": [{\"key\": 0, \"value\": {\"name\": \"Seq A01\", \"bpm\": 120.0, \"lengthBars\": 2, \"loopEndBar\": 2, \"lengthPulses\": 7680,"
+        "\"loopEndPulses\": 7680, \"trackClipMaps\": [[{\"key\": \"Kit\", \"value\": {\"eventList\": {\"events\": []}}}]]}}],"
+        "\"songs\": [{\"name\": \"(unnamed)\", \"ignoreTempo\": false, \"items\": [{\"item.sequenceIndex\": 0, \"item.repeats\": 1}]},"
+        "{\"name\": \"(unnamed)\", \"ignoreTempo\": false, \"items\": []}]}}";
+    Document d;
+    CHECK(parse(text, d).empty());
+    MpcProjectMap map;
+    map.tracks[0].json = 0; map.tracks[0].kit = true; map.tracks[0].name = "Kit";
+    for (unsigned pad = 0; pad < 4; ++pad) map.tracks[0].note[pad] = int16_t(36 + pad);
+    map.sequence[0] = 0;
+    auto before = std::make_unique<Project>(*project);
+    before->stock_song.count = 1;
+    before->stock_song.from_song = {};
+    auto before_bank = std::make_unique<PatternBank>(*bank);
+    before_bank->at[0][3] = Pattern {};
+    MpcSave saved;
+    save_into_mpc_project(d, map, *before, *before_bank, *project, *bank, saved, {}, {}, 128.0);
+    Value* data = d.root.find("data");
+    const auto& items = data->find("songs")->items[0].find("items")->items;
+    CHECK(items.size() == 6 && items[1].find("item.sequenceIndex")->text == "4" && items[5].find("item.repeats")->text == "1");
+    CHECK(data->find("songs")->items[1].find("items")->items.empty());
+    Value* seq = nullptr;
+    for (auto& s : data->find("sequences")->items) if (s.find("key")->integer() == 3) seq = s.find("value");
+    CHECK(seq && seq->find("name")->text == "From Song 1- (unnamed)" && seq->find("lengthBars")->text == "9" && seq->find("lengthPulses")->text == "34560");
+    const auto& tempos = seq->find("seqEventList")->find("events")->items;
+    CHECK(tempos.size() == 6 && tempos[1].find("time")->text == "7680" && tempos[1].find("type")->text == "0");
+    CHECK(tempos[0].find("automation")->find("value")->text == "0.10214504599571228" && tempos[0].find("automation")->find("parameter")->text == "40962");
+    CHECK(tempos[5].find("automation")->find("value")->text == "0.08171603828668595" && tempos[1].find("automation")->find("value")->text == "0.11031664907932282");
+    for (auto& c : seq->find("trackClipMaps")->items[0].items) {
+        const auto& events = c.find("value")->find("eventList")->find("events")->items;
+        CHECK(events.size() >= 12 && events[0].find("type")->text == "1" && events[1].find("type")->text == "2" && events[1].find("automation")->find("note")->text == "257");
+        CHECK(events[0].find("time")->text == "0");
+    }
+    const auto& drum = seq->find("trackClipMaps")->items[0].items[0].find("value")->find("eventList")->find("events")->items;
+    CHECK(drum.size() == 12 + 25 && drum[2].find("type")->text == "3");
+    { // Played: a pattern's own tempo changes while it leads under BPM per pattern; none of them, the project's.
+        auto p2 = std::make_unique<Project>();
+        auto b2 = std::make_unique<PatternBank>();
+        synth(p2->tracks[0], 0);
+        p2->tempo = 1200; p2->seq_tempo = true;
+        auto& seq = b2->at[0][0];
+        seq.length = 2 * 3840;
+        seq.tempos = {{0, 1200}, {3840, 600}};
+        EngineHost host;
+        host.load(*p2, *b2);
+        tones_for(host, *p2);
+        host.set_audio_format(44100, 384);
+        std::vector<int32_t> out(256);
+        host.send({Command::Type::Play});
+        for (int b = 0; b < 132300 / 128; ++b) host.render(out.data(), 128, 1); // a bar at 120 (2 s), then a second at 60
+        CHECK(std::abs(host.position_of(0) - 4800) <= 8);
+        host.send({Command::Type::Stop});
+        host.render(out.data(), 128, 1);
+    }
+    std::puts("stock song ok");
+}
+
 int main() {
+    xpj_document_round_trip();
+    xpj_upgrade_layout();
+    xpj_stock_writes();
+    xpj_new_project_defaults();
+    mpc_project_save_changes();
+    stock_sequencer();
+    stock_song();
+    stock_steps();
+    stock_levels_and_chops();
+    mpc_project_save_new_parts();
+    mpc_project_save_stock_facts();
+    stock_flex_shapes();
+    stock_pad_sound();
+    flex_beat_state();
+    stock_compressor();
+    stock_pad_fx_values();
+    stock_knob_fx_list();
+    mpc_project_save_sample_names();
+    empty_pads_round_trip();
+    bank_sets();
     elektron_sequencing();
     clock_960();
     slice_hit_notes();
@@ -11324,11 +13421,13 @@ int main() {
     helpers();
     project_files();
     recording();
+    recall_lengths();
     preview_progressive();
     effects();
     arrange();
     audio_takes();
     motion();
+    pressure_lane();
     note_mutes();
     pad_mute_lane();
     layouts();

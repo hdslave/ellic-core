@@ -4,6 +4,7 @@
 #include <chrono>
 #include "melodee/engine/dsp.h"
 #include "melodee/engine/engine_info.h"
+#include "melodee/engine/stock_knob_fx.h"
 #include "melodee/model/lane_value.h"
 #include "melodee/model/scales.h"
 #include <algorithm>
@@ -128,6 +129,7 @@ void EngineHost::reload(ProjectPack& pack, bool keep_loops) {
     for (auto& l : live) { l.pending.waiting = false; l.punch.stop(); l.punch.clear(); }
     for (auto& k : kept) { k.punch.clear(); k.target = 255; } // pad-fx C
     flex.clear(); flex_pad = 0; flex_waiting = false; flex_now.store(0, std::memory_order_relaxed);
+    if (stock_flex) { stock_flex->clear(); stock_flex->pick(0); }
     if (!keep_loops) for (auto& s : slots) s.loop_from = s.loop_ticks = 0; // another project: the last one's editor's loop is not its own
     load_state(pack.project, keep_loops);
     snap_mix = true; // its levels from the first block, not eased in from the last project's
@@ -165,6 +167,64 @@ void EngineHost::play_parked(int32_t* out, unsigned frames, float* stems) {
 }
 
 // Everything of a project but its patterns (Reload swaps those in by pointer).
+void EngineHost::use_stock_pads() {
+    stock_pads = true;
+    for (float rate : {44100.0f, 48000.0f, 96000.0f, dsp::sample_rate()}) stock::filter_tables(rate); // made here, not on the audio thread
+    for (auto& slot : slots) {
+        slot.sampler.set_stock(true);
+        slot.stock_knob_io = std::make_unique<Slot::StockKnobBuffer>();
+    }
+    stock_knob_setup();
+}
+
+void EngineHost::use_stock_comp() {
+    if (stock_comp) return;
+    stock_comp = std::make_unique<stock::ColorCompressor>();
+    stock_comp_rate = dsp::sample_rate();
+    stock_comp->prepare(stock_comp_rate, stock::ColorCompressor::block);
+    stock_comp_apply();
+}
+
+// The project's values into the stock app's Compressor; a project without one (or its insert off) as bypassed.
+void EngineHost::stock_comp_apply() {
+    if (!stock_comp) return;
+    const auto& v = stock_comp_values.values;
+    stock::CompValues c;
+    if (stock_comp_values.on) c = {v[0], v[1], v[2], v[3], v[4], v[5]};
+    if (!stock_comp_values.on || stock_comp_values.insert_off) c.bypass = 1;
+    stock_comp->set(c);
+}
+
+// The kits' Knob FX insert as the project has it, at the device's rate now: a filter (HP, LP or BP Filter) its states
+// cleared, or Melodee's stand-in for the effect. None, or bypassed: its pads pass through as they are.
+void EngineHost::stock_knob_setup() {
+    stock_knob_rate = dsp::sample_rate();
+    const auto& k = stock_knob;
+    const int type = k.on && !k.bypass ? stock_knob_filter_type(k.fx) : 0;
+    const auto kind = type ? stock::kind_of_type(type) : stock::FilterKind::Off;
+    const EffectKind effect = k.on && !k.bypass && !type ? stock_knob_fx(k.fx).melodee : EffectKind::None;
+    const int f = stock_knob_param(k.fx, 0), r = stock_knob_param(k.fx, 1); // a filter's Frequency and Resonance
+    const float cutoff = stock_knob_cutoff(k.fx, f >= 0 ? k.values[size_t(f)] : 1.0f), res = stock_knob_res(k.fx, r >= 0 ? k.values[size_t(r)] : 0.0f);
+    for (auto& slot : slots) {
+        if (!slot.stock_knob_io) continue;
+        slot.stock_knob.start(kind, cutoff, res, stock_knob_rate, true);
+        if (slot.stock_knob_effect.kind() != effect) slot.stock_knob_effect.set_kind(effect, pool);
+    }
+    stock_knob_apply();
+}
+
+void EngineHost::stock_knob_apply() {
+    const auto& k = stock_knob;
+    const auto params = stock_knob_melodee(k.fx, k.values);
+    const int f = stock_knob_param(k.fx, 0), r = stock_knob_param(k.fx, 1);
+    const float cutoff = stock_knob_cutoff(k.fx, f >= 0 ? k.values[size_t(f)] : 1.0f), res = stock_knob_res(k.fx, r >= 0 ? k.values[size_t(r)] : 0.0f);
+    for (auto& slot : slots) {
+        if (!slot.stock_knob_io) continue;
+        slot.stock_knob.aim(cutoff, res);
+        if (slot.stock_knob_effect.kind() != EffectKind::None) slot.stock_knob_effect.set_params(params);
+    }
+}
+
 void EngineHost::load_state(const Project& project, bool keep_loops) {
     for (unsigned n = track_count; n < mix_chain_count; ++n) { // the buses, master, loops, submixes; each track's in load_track()
         const auto& chain = project.chain(n);
@@ -212,6 +272,11 @@ void EngineHost::load_state(const Project& project, bool keep_loops) {
     // Pad FX's K1-K3 and Flex Beat's settings.
     mpc_params = project.pad_fx_params;
     flex_mode = project.flex.mode; flex_mix = project.flex.mix; flex_quantize = project.flex.quantize;
+    if (stock_flex) { stock_flex->set_loop(flex_mode); stock_flex->set_mix(flex_mix); stock_flex->set_quantize(flex_quantize); }
+    stock_knob = project.stock_knob;
+    if (stock_pads) stock_knob_setup();
+    stock_comp_values = project.stock_comp;
+    stock_comp_apply();
     song = project.song;
     global_tempo = project.tempo; swing = project.swing;
     seq_tempo = project.seq_tempo; pattern_tempo = project.pattern_tempo;
@@ -254,7 +319,8 @@ void EngineHost::set_audio_format(double frames_a_second, uint64_t latency_frame
 void EngineHost::follow_tempo() {
     unsigned own = pattern_tempo[lead % pattern_count];
     // MIDI clock in leads; then the song's tempo lane while the song plays (roadmap P5); then BPM per pattern.
-    uint16_t now = uint16_t(ext_on && ext_tempo ? ext_tempo : song_mode && lane_tempo ? lane_tempo : seq_tempo && own ? own : global_tempo);
+    uint16_t now = uint16_t(ext_on && ext_tempo ? ext_tempo : song_mode && lane_tempo ? lane_tempo : !song_mode && pattern_lane ? pattern_lane
+                            : seq_tempo && own ? own : global_tempo);
     if (now == tempo) return;
     tempo = now;
     for (auto& s : slots) s.sampler.set_tempo(tempo);
@@ -269,6 +335,24 @@ void EngineHost::follow_lane() {
     } else {
         lane_tempo = 0;
     }
+    follow_tempo();
+}
+
+// The leading pattern's own tempo changes (Pattern::tempos), where it plays now, under BPM per pattern. Melodee's
+// patterns have none: its tempo stays as follow_tempo() has it.
+void EngineHost::follow_pattern_tempo() {
+    unsigned now = 0;
+    if (seq_tempo && !song_mode)
+        for (unsigned t = 0; t < track_count; ++t) {
+            const auto& slot = slots[t];
+            if (slot.silent || slot.pattern != lead || !patterns[t][slot.pattern]) continue;
+            const auto& pattern = *patterns[t][slot.pattern];
+            if (pattern.tempos.empty()) continue;
+            now = pattern_tempo_at(pattern, (tick_now - slot.start) % std::max<uint32_t>(pattern.length, 1));
+            break;
+        }
+    if (now == pattern_lane) return;
+    pattern_lane = uint16_t(now);
     follow_tempo();
 }
 
@@ -434,7 +518,7 @@ void EngineHost::load_track(unsigned t, const Track& track) {
     slot.out_was = slot.out; // loaded: no crossing over
     for (unsigned b = 0; b < bus_count; ++b) { slot.sends[b] = track.mix.sends[b] / 100.0f; slot.mix_sends[b] = track.mix.sends[b]; }
     slot.mute = track.mix.mute; slot.solo = track.mix.solo;
-    slot.pattern = track.pattern;
+    slot.set_pattern(track.pattern);
     slot.off = track.off; slot.off_queued = false; // sequence links: silent from the next Play
     patterns_now[t].store(slot.pattern, std::memory_order_relaxed);
     for (unsigned k = 0; k < max_slots; ++k) {
@@ -724,6 +808,16 @@ void EngineHost::apply(const Command& c) {
         break;
     }
     case Type::FlexBeat:
+        if (stock_flex) { // the stock app's: its own rules for when a pad takes over
+            switch (c.index) {
+            case 0: stock_flex->pick(unsigned(c.value) % flex_shape_pads); break;
+            case 1: flex_mode = uint8_t(c.value != 0); stock_flex->set_loop(flex_mode); break;
+            case 2: flex_mix = uint8_t(std::clamp<int>(c.value, 0, 100)); stock_flex->set_mix(flex_mix); break;
+            case 3: flex_quantize = c.value != 0; stock_flex->set_quantize(flex_quantize); break;
+            default: break;
+            }
+            break;
+        }
         switch (c.index) {
         case 0:
             flex_pad = uint8_t(c.value % int(flex_pads));
@@ -776,6 +870,8 @@ void EngineHost::apply(const Command& c) {
             break;
         case 2: r.rate = unsigned(c.value) % arp_rates; break;
         case 5: r.pressure_velocity = c.value != 0; break;
+        case 6: repeat_swing = uint8_t(std::clamp<int>(c.value, 50, 75)); break; // the stock app's (use_stock_repeat())
+        case 7: repeat_shift = int16_t(std::clamp<int>(c.value, -480, 480)); break;
         }
         break;
     }
@@ -791,7 +887,7 @@ void EngineHost::apply(const Command& c) {
     case Type::RecordArm: {
         if (take.state() != TakeRecorder::State::Idle) break;
         unsigned source = c.track % unsigned(InputSource::Count);
-        if (source != source_now.load(std::memory_order_relaxed)) { source_now.store(source, std::memory_order_relaxed); recall_ring.restart(); }
+        source_now.store(source, std::memory_order_relaxed); // a new one starts the ring again (its key)
         bool seq = c.pattern == 255;
         uint32_t length = 0;
         cue_track = -1;
@@ -811,15 +907,12 @@ void EngineHost::apply(const Command& c) {
         if (take.state() != TakeRecorder::State::Idle) break;
         unsigned source = c.track % unsigned(InputSource::Count), track = c.index % track_count;
         bool post = c.value != 0;
-        bool same = source == source_now.load(std::memory_order_relaxed)
-                 && (source != unsigned(InputSource::Track)
-                     || (track == source_track.load(std::memory_order_relaxed) && post == source_post.load(std::memory_order_relaxed)));
         source_now.store(source, std::memory_order_relaxed);
         source_track.store(track, std::memory_order_relaxed);
         source_post.store(post, std::memory_order_relaxed);
-        if (!same) recall_ring.restart(); // what came in before is another source's
-        break;
+        break; // another source starts the ring again (its key)
     }
+    case Type::RecallMix: recall_mix.store(c.value != 0, std::memory_order_relaxed); break;
     case Type::RecordAutoEnd: auto_quiet = c.position; auto_silence_db = float(c.value); break;
     case Type::RecordGain: record_gain = std::pow(10.0f, std::clamp<int>(c.value, -24, 24) / 20.0f); break;
     case Type::RecordNow: take.start_now(); break;
@@ -836,6 +929,15 @@ void EngineHost::apply(const Command& c) {
     case Type::LoopMonitor: loop_monitor.store(uint8_t(std::clamp<int>(c.value, 0, int(Monitor::Count) - 1)), std::memory_order_relaxed); break;
     case Type::KnobFx: knob_command(c); break;
     case Type::Compressor: {
+        if (c.index >= 16 && c.index < 28) { // the stock app's Compressor (use_stock_comp())
+            const unsigned k = (c.index - 16) / 2;
+            if ((c.index & 1) == 0) { stock_comp_low = uint16_t(c.value); break; }
+            const uint32_t bits = uint32_t(stock_comp_low) | (uint32_t(uint16_t(c.value)) << 16);
+            float v;
+            std::memcpy(&v, &bits, 4);
+            if (v >= 0 && v <= 1) { stock_comp_values.on = true; stock_comp_values.values[k] = v; stock_comp_apply(); }
+            break;
+        }
         MasterComp settings = comp_settings;
         switch (c.index) {
         case 0: settings.on = c.value != 0; break;
@@ -943,19 +1045,8 @@ void EngineHost::apply(const Command& c) {
         break;
     case Type::Pressure: {
         if (!slot.engine) break;
-        if (slot.kind == EngineKind::Midi && slot.base[midi_track::PressureOut] != midi_track::PressureOff && c.index < 128) { // roadmap P4 (M2)
-            bool poly = slot.base[midi_track::PressureOut] == midi_track::PressurePoly;
-            bool multi = midi_track::is_multi(slot.base[midi_track::Channel]);
-            uint8_t ch = multi ? midi_track::multi_channel(c.index) : midi_track::base_channel(slot.base[midi_track::Channel]);
-            uint8_t note = multi ? uint8_t(midi_track::multi_note) : uint8_t(c.index);
-            MidiOutEvent e {poly ? MidiOutEvent::Kind::PolyPressure : MidiOutEvent::Kind::ChannelPressure,
-                            ch, note, uint8_t(std::clamp<int>(c.value, 0, 127)), 0,
-                            frame_now + block_at};
-            e.dest = midi_track::dest_of(slot.base[midi_track::Port]); e.track = c.track % track_count;
-            emit(e);
-        }
+        press_key(c.track % track_count, slot, c.index, c.value, frame_now + block_at);
         float value = std::clamp<int>(c.value, 0, 127) / 127.0f;
-        engine_pressure(slot, c.index, value);
         // The arp's notes follow the pressure of the key they came from, while it is held.
         if (slot.repeat.on) slot.repeat.press_harder(c.index, value); // Note Repeat plays the key itself: its pressure is above
         if (slot.arp.on) {
@@ -1065,6 +1156,7 @@ void EngineHost::apply(const Command& c) {
             bool program = old && slot.kind == EngineKind::Midi && slot.pattern == c.pattern % pattern_count && old->program != c.data->program;
             retire(old);
             if (running && slot.pattern == c.pattern % pattern_count) fit_kept(c.track % track_count); // pad-fx C: its punches as it holds them now
+            if (slot.pattern == c.pattern % pattern_count) slot.ramps_stale = true; // its lines as the new copy draws them, next tick
             if (replan) plan_follow(c.track % track_count);
             if (program) midi_program(c.track % track_count, frame_now, false); // its own program turned: sent now
         }
@@ -1079,7 +1171,7 @@ void EngineHost::apply(const Command& c) {
         }
         slot.off_queued = false;
         if (running && !song_mode) slot.queued = uint8_t(c.value % pattern_count);
-        else if (!song_mode) { slot.pattern = uint8_t(c.value % pattern_count); slot.queued = 255; slot.off = false; lead = slot.pattern; follow_tempo(); }
+        else if (!song_mode) { slot.set_pattern(uint8_t(c.value % pattern_count)); slot.queued = 255; slot.off = false; lead = slot.pattern; follow_tempo(); }
         patterns_now[c.track % track_count].store(slot.pattern, std::memory_order_relaxed);
         if (!running && slot.kind == EngineKind::Midi) midi_program(c.track % track_count, frame_now, false); // roadmap P4: its own program
         break;
@@ -1095,8 +1187,8 @@ void EngineHost::apply(const Command& c) {
         unsigned t = c.track % track_count;
         if (!running || song_mode || slot.pattern != c.pattern % pattern_count || slot.silent) break;
         const auto& other = slots[c.index % track_count];
-        if (c.index < track_count && c.index != t && !other.silent) slot.start = other.start; // the track it fits: from its top
-        else slot.start = tick_now - (tick_now - slot.start) % std::max<uint32_t>(patterns[t][slot.pattern]->length, 1);
+        if (c.index < track_count && c.index != t && !other.silent) slot.set_start(other.start); // the track it fits: from its top
+        else slot.set_start(tick_now - (tick_now - slot.start) % std::max<uint32_t>(patterns[t][slot.pattern]->length, 1));
         fit_kept(t);    // pad-fx C: its punches as it counts now
         plan_follow(t); // roadmap P5: counted from its top again
         break;
@@ -1147,8 +1239,8 @@ void EngineHost::apply(const Command& c) {
         loop_restart = true;
         for (auto& s : slots) {
             if (s.off_queued) { s.off = true; s.off_queued = false; }
-            if (s.queued != 255) { s.pattern = s.queued; s.queued = 255; s.off = false; } // a launch ends off
-            s.start = 0; s.clip = -1; s.silent = song_mode || s.off; // off (sequence links): until a launch
+            if (s.queued != 255) { s.set_pattern(s.queued); s.queued = 255; s.off = false; } // a launch ends off
+            s.set_start(0); s.clip = -1; s.silent = song_mode || s.off; // off (sequence links): until a launch
         }
         in_song.store(song_mode, std::memory_order_relaxed);
         {
@@ -1195,11 +1287,12 @@ void EngineHost::apply(const Command& c) {
         if (scene_tempo) { global_tempo = scene_tempo; scene_tempo = 0; } // roadmap P5: a scene's, still waiting for its bar: with its patterns, below
         scene_mutes_now(); // and its mutes
         mutes_due(); // issue 40: and the hand's still waiting for their beat or bar
+        pattern_lane = 0; // a pattern's own tempo changes with it
         follow_lane(); // roadmap P5: the project's tempo again
         for (unsigned t = 0; t < track_count; ++t) {
             positions_now[t].store(-1, std::memory_order_relaxed);
             for (auto& skip : slots[t].skips) skip.key = -1;
-            if (slots[t].queued != 255) { slots[t].pattern = slots[t].queued; slots[t].queued = 255; slots[t].off = false; } // a launch ends off
+            if (slots[t].queued != 255) { slots[t].set_pattern(slots[t].queued); slots[t].queued = 255; slots[t].off = false; } // a launch ends off
             if (slots[t].off_queued) { slots[t].off = true; slots[t].off_queued = false; } // off waiting for its bar
             slots[t].silent = false; slots[t].clip = -1;
             slots[t].follow_do = 0; // roadmap P5
@@ -1236,7 +1329,7 @@ void EngineHost::apply(const Command& c) {
         restart_ahead();
         arp_ticks = 0; until_arp = 0; arp_origin = tick_now; // the repeats from it
         loop_restart = true;
-        for (auto& s : slots) { s.start = 0; for (auto& skip : s.skips) skip.key = -1; }
+        for (auto& s : slots) { s.set_start(0); for (auto& skip : s.skips) skip.key = -1; }
         for (unsigned t = 0; t < track_count; ++t) fit_kept(t);    // pad-fx C: a kept punch the new place is not in lets go
         for (unsigned t = 0; t < track_count; ++t) plan_follow(t); // roadmap P5: counted from the patterns' top again
         tick_count.store(tick_now, std::memory_order_relaxed);
@@ -1484,6 +1577,7 @@ void EngineHost::make_call(unsigned t, Slot& slot, const EngineCall& c) {
     case Op::RestorePads: slot.sampler.restore_pads(); break;
     case Op::PadMute: slot.sampler.set_pad_mute(unsigned(c.a), c.b != 0, c.flag); break;
     case Op::PadFxParam: (*pad_fx)[t % track_count][unsigned(c.a) % sampler_pads][unsigned(c.b) % pad_slots].set_param(unsigned(c.c), c.d); break;
+    case Op::AllOff: e->all_notes_off(); break;
     }
 }
 
@@ -1547,6 +1641,23 @@ void EngineHost::follow_stop(Slot& slot, bool stop, unsigned at, bool whole) {
     slot.stop_frames[slot.stop_count++] = uint16_t(at);
 }
 
+// A key's pressure (0..127) on the track's sound and, on a MIDI track, out as its PRESSURE says (roadmap P4, M2), at
+// frame `at`: a pad's or MIDI in's as played, or its Motion lane's as Seq Record took it.
+void EngineHost::press_key(unsigned t, Slot& slot, unsigned key, int value, uint64_t at) {
+    if (!slot.engine) return;
+    value = std::clamp(value, 0, 127);
+    if (slot.kind == EngineKind::Midi && slot.base[midi_track::PressureOut] != midi_track::PressureOff && key < 128) {
+        bool poly = slot.base[midi_track::PressureOut] == midi_track::PressurePoly;
+        bool multi = midi_track::is_multi(slot.base[midi_track::Channel]); // melodee-hdslave: Multi, pad n on channel n
+        uint8_t ch = multi ? midi_track::multi_channel(int(key)) : midi_track::base_channel(slot.base[midi_track::Channel]);
+        uint8_t note = multi ? uint8_t(midi_track::multi_note) : uint8_t(key);
+        MidiOutEvent e {poly ? MidiOutEvent::Kind::PolyPressure : MidiOutEvent::Kind::ChannelPressure, ch, note, uint8_t(value), 0, at};
+        e.dest = midi_track::dest_of(slot.base[midi_track::Port]); e.track = uint8_t(t % track_count);
+        emit(e);
+    }
+    engine_pressure(slot, int(key), value / 127.0f);
+}
+
 // The engine's frames [at, at + frames) into its buffers; a kit's pads that go apart (Sidechain's key pad, Knob FX)
 // into theirs at the same frames.
 void EngineHost::render_engine(unsigned t, Slot& slot, unsigned at, unsigned frames, bool stopped) {
@@ -1557,6 +1668,7 @@ void EngineHost::render_engine(unsigned t, Slot& slot, unsigned at, unsigned fra
         for (unsigned b = 0; b < bus_count; ++b) slot.sampler.set_send_out(b, slot.pad_sends->l[b] + at, slot.pad_sends->r[b] + at);
         slot.sampler.set_stem_out(pad_stem_ring ? pad_stem_ring->pad_rows(t) : nullptr, pad_stem_rows.get(), block, at);
         for (unsigned n = 0; n < sub_count; ++n) slot.sampler.set_sub_out(n, slot.pad_subs->l[n] + at, slot.pad_subs->r[n] + at);
+        if (slot.stock_knob_io) slot.sampler.set_stock_knob_out(slot.stock_knob_io->l + at, slot.stock_knob_io->r + at);
     }
     // Freeze plan F2b: while its print plays in its place, the engine hears the song stopped (held_clock, Slot::hears_stop).
     // The host cuts none of its notes, and what it plays by itself stops, so the print is heard alone and it sleeps.
@@ -1568,6 +1680,7 @@ void EngineHost::render_engine(unsigned t, Slot& slot, unsigned at, unsigned fra
     effect_clock_now = heard;
     if (slot.engine == &slot.sampler) {
         slot.knob_pad_fed |= slot.sampler.knob_fed(); slot.send_pad_fed |= slot.sampler.sends_fed(); slot.sub_pad_fed |= slot.sampler.subs_fed();
+        slot.stock_knob_fed |= slot.sampler.stock_knob_fed();
     }
     if (keyed_plugin == int(t)) plugin_key(slot, at, frames);
 }
@@ -1619,7 +1732,10 @@ void EngineHost::cancel_off(Slot& slot, int key) {
 void EngineHost::run_offs(Slot& slot, unsigned frames) {
     for (auto& off : slot.offs) {
         if (off.key < 0) continue;
-        off.samples -= int32_t(frames);
+        // Melodee lets go at the run the end falls in; the stock app (use_stock_pads()) on its frame (a run starts on
+        // each tick, so on the tick a note ends).
+        if (stock_pads && off.samples > 0) { off.samples -= int32_t(frames); continue; }
+        if (!stock_pads) off.samples -= int32_t(frames);
         if (off.samples <= 0) {
             engine_note_off(slot, off.key);
             if (off.key == slot.held.key) slot.held = {}; // nothing took it over
@@ -1812,7 +1928,7 @@ void EngineHost::mod_write(unsigned t, unsigned param, unsigned pad, int value) 
     }
     if (param == motion_wheel) { if (slot.engine) engine_wheel(slot, std::clamp(value / 127.0f, 0.0f, 1.0f)); return; }
     if (param == motion_bend) { if (slot.engine) engine_bend(slot, std::clamp(value / 64.0f, -1.0f, 1.0f)); return; }
-    if (param == motion_cc) return; // issue 66: not a modulator's
+    if (param == motion_cc || param == motion_pressure) return; // issue 66: not a modulator's (nor is pressure)
     if (int which = pad_param_of(param); which >= 0) {
         if (slot.kind == EngineKind::Sampler || slot.kind == EngineKind::Keygroup) slot.sampler.move_pad(pad % sampler_pads, PadParam(which), value);
         return;
@@ -2052,6 +2168,8 @@ void EngineHost::restore(Slot& slot) {
     }
     for (auto& l : slot.locks) l.param = -1; // locks end with everything they moved
     slot.locks_on = 0;
+    for (auto& r : slot.ramps) r.param = -1; // and ramps
+    slot.ramps_on = 0;
     if (mods_on) mod_back(unsigned(&slot - slots.data())); // roadmap P4: modulators swing around the values as set again
     if (slot.strip_moved) { // the mixer's strip back as set (it glides there)
         strips[unsigned(&slot - slots.data())].set(strip_set_by[unsigned(&slot - slots.data())]);
@@ -2079,10 +2197,38 @@ void EngineHost::restore(Slot& slot) {
 // Motion at tick `at` of the track's pattern (roadmap P1: the pattern's own, at
 // tick resolution): each lane starts the pattern at the track's own value,
 // then follows its points; a lock holds for its ticks, then its lane goes
-// back to what it holds as recorded there (else the track's own value).
+// back to what it holds as recorded there (else the track's own value). A
+// ramp moves its lane a little each tick on its way to the lane's next point
+// (not while a lock holds the lane). Played from anywhere but the tick after
+// the last (a Locate, an edit loop, a track playing its steps in another
+// order), the ramps are worked out afresh where it lands.
 void EngineHost::play_motion(unsigned t, Slot& slot, const Pattern& pattern, uint32_t from, uint32_t to, bool top) {
     const uint32_t at = from; // a tick of a directed track plays [from, to) of its pattern (directed())
-    if (top) restore(slot);
+    if (top) {
+        restore(slot);
+        // A lane whose first point was set by hand holds its value from the start, as planned beforehand (played_pattern()).
+        // A pattern not planned (or edited since) plays no ramps: its points hold, as in builds before ramps.
+        if (pattern.ramps_planned())
+            for (uint32_t n : pattern.ramp_plan.leads)
+                if (n < pattern.motion.size()) move_lane(t, slot, pattern.motion[n].param, pattern.motion[n].pad, pattern.motion[n].value);
+    }
+    if (!top && at != slot.motion_at + 1) slot.ramps_stale = true; // a jump: the ramps where it lands
+    slot.motion_at = at;
+    if (slot.ramps_stale) reseed_ramps(t, slot, pattern, at);
+    unsigned ramps_left = slot.ramps_on; // the ramps playing, no further than the last of them
+    for (size_t k = 0; k < slot.ramps.size() && ramps_left; ++k) {
+        auto& r = slot.ramps[k];
+        if (r.param < 0) continue;
+        --ramps_left;
+        if (at <= r.from || at > r.to) { r.param = -1; --slot.ramps_on; continue; } // left (on its end tick its point ends it)
+        int value = Pattern::ramp_value(r.from, r.a, r.to, r.b, at);
+        if (value == r.last) continue;
+        bool locked = false;
+        for (const auto& l : slot.locks) locked |= l.param == r.param && l.pad == r.pad;
+        if (locked) continue;
+        r.last = value;
+        move_lane(t, slot, unsigned(r.param), r.pad, value);
+    }
     if (slot.locks_on)
         for (auto& l : slot.locks) {
             if (l.param < 0 || --l.left > 0) continue;
@@ -2092,17 +2238,67 @@ void EngineHost::play_motion(unsigned t, Slot& slot, const Pattern& pattern, uin
             int value = pattern.lane_value(at, param, pad, none);
             if (value == none) restore_lane(t, slot, param, pad);
             else move_lane(t, slot, param, pad, value);
+            for (auto& r : slot.ramps) // a ramp under the lock goes on from there (not sending that value again)
+                if (r.param == int(param) && r.pad == pad) r.last = value;
         }
     for (size_t n = pattern.motion_lower(from); n < pattern.motion.size() && pattern.motion[n].tick < to; ++n) {
         const auto& m = pattern.motion[n];
-        move_lane(t, slot, m.param, m.pad, m.value);
-        if (!m.lock()) continue;
+        bool reached = false; // a ramp on its lane got to its value already (a value spans several ticks): not sent again
+        if (!m.lock() && slot.ramps_on) // a point ends any ramp on its lane
+            for (auto& r : slot.ramps)
+                if (r.param == m.param && r.pad == m.pad) { reached = r.last == m.value; r.param = -1; --slot.ramps_on; }
+        if (!reached) move_lane(t, slot, m.param, m.pad, m.value);
+        if (!m.lock()) {
+            if (!m.ramp || !pattern.ramps_planned()) continue; // a ramp starts another, as planned (played_pattern())
+            size_t to = pattern.planned_ramp_end(n);
+            if (to >= pattern.motion.size()) continue;
+            for (auto& r : slot.ramps)
+                if (r.param < 0) { r = {int16_t(m.param), m.pad, m.tick, pattern.motion[to].tick, m.value, pattern.motion[to].value, m.value}; ++slot.ramps_on; break; }
+            continue;
+        }
         bool again = false; // a lock already on this lane starts over; else a free one
         for (auto& l : slot.locks)
             if (l.param == m.param && l.pad == m.pad) { l.left = m.hold; again = true; }
         if (again) continue;
         for (auto& l : slot.locks)
             if (l.param < 0) { l = {int16_t(m.param), m.pad, m.hold}; ++slot.locks_on; break; }
+    }
+}
+
+// The pattern playing came again (an edit) while its ramps ran: the ramps the new copy has running at `at` take
+// over (from where their lines are now), and a lane whose ramp is gone goes where the new copy has it (as a lock's
+// end does). Once per copy, bounded by its points; nothing allocated.
+void EngineHost::reseed_ramps(unsigned t, Slot& slot, const Pattern& pattern, uint32_t at) {
+    slot.ramps_stale = false;
+    const bool ramps = pattern.ramps_planned() && !pattern.ramp_plan.ends.empty(); // the new copy has ramps at all
+    if (!ramps && !slot.ramps_on) return; // none ran and none run: nothing to work out (most patterns, every edit)
+    std::array<Slot::Ramp, motion_ramps_at_once> was = slot.ramps;
+    for (auto& r : slot.ramps) r.param = -1;
+    slot.ramps_on = 0;
+    for (size_t n = 0; ramps && n < pattern.motion.size() && pattern.motion[n].tick < at; ++n) { // ramps begun before `at`
+        const auto& m = pattern.motion[n];
+        if (!m.ramp || m.lock()) continue;
+        size_t to = pattern.planned_ramp_end(n);
+        if (to >= pattern.motion.size() || pattern.motion[to].tick <= at) continue; // over by now (one per lane holds `at`)
+        Slot::Ramp next {int16_t(m.param), m.pad, m.tick, pattern.motion[to].tick, m.value, pattern.motion[to].value, INT32_MIN};
+        for (const auto& old : was) // the same line as before: where it got to stands (nothing sent again)
+            if (old.param == next.param && old.pad == next.pad && old.from == next.from && old.to == next.to && old.a == next.a && old.b == next.b)
+                next.last = old.last;
+        for (auto& r : slot.ramps)
+            if (r.param < 0) { r = next; ++slot.ramps_on; break; }
+    }
+    for (const auto& old : was) { // a lane that was ramping and is no more: where the new copy has it
+        if (old.param < 0) continue;
+        bool still = false;
+        for (const auto& r : slot.ramps) still |= r.param == old.param && r.pad == old.pad;
+        if (still) continue;
+        bool locked = false;
+        for (const auto& l : slot.locks) locked |= l.param == old.param && l.pad == old.pad;
+        if (locked) continue; // the lock's end puts it right
+        constexpr int none = INT32_MIN;
+        int value = pattern.lane_value(at, unsigned(old.param), old.pad, none);
+        if (value == none) restore_lane(t, slot, unsigned(old.param), old.pad);
+        else move_lane(t, slot, unsigned(old.param), old.pad, value);
     }
 }
 
@@ -2176,6 +2372,7 @@ void EngineHost::move_lane(unsigned t, Slot& slot, unsigned param, unsigned pad,
         }
         return;
     }
+    if (param == motion_pressure) { press_key(t, slot, pad, value, seq_frame()); return; } // a held note's pressure, as taken
     if (param >= motion_pad_base) { // a kit pad's own value (a keygroup's sound's)
         if (slot.kind == EngineKind::Sampler || slot.kind == EngineKind::Keygroup) {
             EngineCall call;
@@ -2202,6 +2399,7 @@ void EngineHost::restore_lane(unsigned t, Slot& slot, unsigned param, unsigned p
     if (param == motion_wheel) { engine_wheel(slot, slot.wheel); return; }
     if (param == motion_bend) { engine_bend(slot, slot.bend); return; }
     if (param == motion_cc) return; // issue 66: the controller stays where the lane left it, as a knob would
+    if (param == motion_pressure) { press_key(t, slot, pad, 0, seq_frame()); return; } // the key let go
     if (param == motion_pad_mute) { // issue 32: the pad's mute as set
         if (slot.kind == EngineKind::Sampler || slot.kind == EngineKind::Keygroup) pad_mute_call(slot, pad % sampler_pads, (slot.pad_mutes[pad % sampler_pads / 64] >> (pad % 64)) & 1);
         return;
@@ -2264,10 +2462,14 @@ void EngineHost::bar_start() {
             auto& slot = slots[t];
             if (slot.off_queued) { slot.off_queued = false; slot.off = true; stop_track(t); continue; } // off (sequence links)
             if (slot.queued == 255) continue;
+            if (stock_launch && running && patterns[t][slot.pattern]) { // the stock app's: when the sequence playing ends
+                const uint32_t length = std::max<uint32_t>(patterns[t][slot.pattern]->length, 1);
+                if ((tick_now - slot.start) % length) continue;
+            }
             // A MIDI track that read this launch ahead (play_ahead()) sent these already, ahead of the notes it sent.
             const bool sent = slot.kind == EngineKind::Midi && slot.ahead_bar == tick_now && slot.ahead_queued == slot.queued;
             if (slot.kind == EngineKind::Midi && slot.queued != slot.pattern && !sent) midi_all_off(t, early_frame(t)); // the old pattern's notes end
-            slot.pattern = slot.queued; slot.queued = 255; slot.start = tick_now;
+            slot.set_pattern(slot.queued, tick_now); slot.queued = 255;
             drop_kept(t); // pad-fx C: the old pattern's punches end here
             if (slot.kind == EngineKind::Midi && !sent) midi_program(t, early_frame(t), false); // roadmap P4: a pattern's own program, ahead of its notes
             patterns_now[t].store(slot.pattern, std::memory_order_relaxed);
@@ -2281,7 +2483,7 @@ void EngineHost::bar_start() {
         follow_tempo(); // BPM per pattern: the one launched last leads
         return;
     }
-    if (tick_now) ++song_bar_now; // into the next bar (not the first tick: the bar Play began on)
+    if (tick_now) { ++song_bar_now; clip_ends(); } // into the next bar (not the first tick: the bar Play began on)
     // Played on into this bar: not Play's first bar, nor the bar line MTC placed the song on (mtc_place()).
     const bool moved_on = tick_now != 0 && !song_placed;
     song_placed = false;
@@ -2298,7 +2500,8 @@ void EngineHost::bar_start() {
     else if ((rendering || !goes_round) && past_end) { // the end of the song
         running = false;
         heard_turn();
-        if (rendering) render_out.tail(); // on until the mix falls silent
+        if (rendering && stock_song_tail) render_out.tail_for(uint32_t(uint64_t(stock_song_tail) * render_out.rate() / uint32_t(dsp::model_rate)), block_at);
+        else if (rendering) render_out.tail(); // on until the mix falls silent
         for (auto& s : slots) { for (auto& off : s.offs) if (off.key >= 0) { engine_note_off(s, off.key); off.key = -1; } s.held = {}; }
         drop_punches(); // no tick comes to end them
         mutes_due(); // issue 40: nor the step a mute or solo waits for: set now, as Stop sets them
@@ -2349,7 +2552,7 @@ void EngineHost::follow(unsigned t) {
     follows_now[t].store(follows_now[t].load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
     if (to < 0) { stop_track(t); return; } // STOP
     if (slot.kind == EngineKind::Midi && unsigned(to) != slot.pattern) midi_all_off(t, early_frame(t)); // as a launch
-    slot.pattern = uint8_t(to); slot.start = tick_now;
+    slot.set_pattern(uint8_t(to), tick_now);
     drop_kept(t); // pad-fx C: the old pattern's punches end here
     if (slot.kind == EngineKind::Midi) midi_program(t, early_frame(t), false);
     patterns_now[t].store(slot.pattern, std::memory_order_relaxed);
@@ -2358,12 +2561,44 @@ void EngineHost::follow(unsigned t) {
     plan_follow(t);
 }
 
+// Issue 85: a clip cut short, one that ends before its pattern comes round (a clip placed over its tail, a length
+// shorter than its pattern), lets go of what it plays where it ends, whatever comes after it on the lane: its kit's
+// one-shots and its held notes do not play on into the next clip. One that ends where its pattern comes round rings
+// on, as a pattern into the next one does. song_bar_now is the bar after the one that played, before the loop's turn.
+void EngineHost::clip_ends() {
+    for (unsigned t = 0; t < track_count; ++t) {
+        auto& slot = slots[t];
+        if (slot.silent || slot.clip < 0 || unsigned(slot.clip) >= song.count) continue;
+        const Clip& clip = song.clips[size_t(slot.clip)];
+        if (clip.track != t || clip.end() != song_bar_now) continue; // plays on, or changed under it: left as it is
+        const uint32_t length = std::max<uint32_t>(patterns[t][slot.pattern % pattern_count]->length, 1);
+        if ((tick_now - slot.start) % length) let_go(t);
+    }
+}
+
+// What track t plays lets go now, as a double Stop has it: the notes still owed an off end, the engine's voices go to
+// their release (a kit's one-shots too, a plug-in hears All Notes Off), the track's MIDI out notes end.
+void EngineHost::let_go(unsigned t) {
+    t %= track_count;
+    auto& slot = slots[t];
+    for (auto& off : slot.offs) if (off.key >= 0) { engine_note_off(slot, off.key); off.key = -1; }
+    slot.held = {};
+    if (slot.engine) {
+        EngineCall call;
+        call.op = EngineCall::Op::AllOff;
+        if (!keep_call(slot, call)) make_call(t, slot, call);
+    }
+    midi_all_off(t, early_frame(t));
+}
+
 void EngineHost::clips_at_bar(bool force) {
     bar_now.store(song_bar_now, std::memory_order_relaxed);
     uint32_t bar_tick = tick_now - tick_now % bar; // the tick this bar began on
     for (unsigned t = 0; t < track_count; ++t) {
         auto& slot = slots[t];
         int index = song.clip_at(t, song_bar_now);
+        // Issue 85: a muted clip stops what played on the bar before it (a clip muted while it plays too).
+        if (index >= 0 && song.clips[size_t(index)].muted && slot.clip >= 0 && !slot.silent) let_go(t);
         slot.silent = index < 0 || song.clips[size_t(index)].muted;
         if (slot.silent) { slot.clip = -1; positions_now[t].store(-1, std::memory_order_relaxed); continue; }
         const auto& clip = song.clips[size_t(index)];
@@ -2373,10 +2608,10 @@ void EngineHost::clips_at_bar(bool force) {
             // A clip starts, the loop came back (to its first bar, or inside it), or the clip was changed while it
             // played: its pattern from where the clip says.
             slot.clip = index;
-            slot.pattern = clip.pattern;
+            slot.set_pattern(clip.pattern);
             drop_kept(t); // pad-fx C: the clip before's punches end here
             if (slot.kind == EngineKind::Midi) midi_program(t, early_frame(t), false); // roadmap P4
-            slot.start = start;
+            slot.set_start(start);
             patterns_now[t].store(slot.pattern, std::memory_order_relaxed);
         }
     }
@@ -2430,7 +2665,7 @@ void EngineHost::mtc_place(double seconds, bool round) {
         }
     } else {
         tick_now = at;
-        for (auto& s : slots) s.start = 0;
+        for (auto& s : slots) s.set_start(0);
         for (unsigned t = 0; t < track_count; ++t) fit_kept(t); // pad-fx C: as Locate
     }
     tick_count.store(tick_now, std::memory_order_relaxed);
@@ -2446,6 +2681,7 @@ void EngineHost::arp_tick() {
         auto& r = slot.repeat;
         if (!r.on || !r.count || !slot.engine) continue;
         unsigned rate = arp_rate_ticks(r.rate);
+        if (stock_repeat) { stock_repeat_tick(t, slot, rate); continue; }
         if (arp_ticks % rate) continue;
         if (song_recording && running && !count_left && !slot.silent) // Seq Record: each repeat goes into the pattern as a note
             for (unsigned n = 0; n < r.count; ++n) arp_write(t, slot, r.keys[n], r.velocity_of(n), rate, NoteRepeat::gate);
@@ -2472,12 +2708,35 @@ void EngineHost::arp_tick() {
     ++arp_ticks;
 }
 
+// The stock app's Note Repeat (use_stock_repeat(), sample-purist's Purist): a hit on each step of the rate counted
+// from the pattern's start, every second step of a straight rate late by Time Correct's swing, every hit moved by its
+// shift (early too), each 75 % of a step long; one falling inside this arp tick plays (and is written) where it falls.
+void EngineHost::stock_repeat_tick(unsigned t, Slot& slot, unsigned rate) {
+    auto& r = slot.repeat;
+    const int64_t step = int64_t(rate) * arp_tick_ticks, shift = repeat_shift;
+    const int64_t now = int64_t(int32_t(arp_origin + arp_ticks * arp_tick_ticks - slot.start)); // the arp's clock in the sequencer's ticks
+    const double late = arp_rate_triplet(r.rate) ? 0 : double(step) * (double(repeat_swing) - 50) / 50;
+    auto floor_div = [](int64_t a, int64_t b) { return a >= 0 ? a / b : -((-a + b - 1) / b); };
+    int64_t hit = -1;
+    for (int64_t s = floor_div(now - shift - int64_t(late) - step, step); s <= floor_div(now - shift, step) + 1 && hit < 0; ++s) {
+        const int64_t at = s * step + ((s & 1) ? int64_t(late + 0.5) : 0) + shift;
+        if (at >= now && at < now + int64_t(arp_tick_ticks)) hit = at - now;
+    }
+    if (hit < 0) return;
+    constexpr unsigned gate = 75;
+    if (song_recording && running && !count_left && !slot.silent)
+        for (unsigned n = 0; n < r.count; ++n) arp_write(t, slot, r.keys[n], r.velocity_of(n), rate, gate, int32_t(hit));
+    const auto length = std::max<int32_t>(64, int32_t(arp_tick_length() * rate * gate / 100.0));
+    if (hit > 0) { slot.repeat_late = int32_t(arp_tick_length() * double(hit) / arp_tick_ticks); slot.repeat_length = length; return; }
+    repeat_step(slot, length);
+}
+
 // Seq Record: an arp or Note Repeat note written into the track's pattern at the step it plays, counted as tick()
 // counts it: from where the pattern started (a clip's start may lie before tick 0), in an editor's loop, or round
-// its kit lane's own.
-void EngineHost::arp_write(unsigned t, Slot& slot, int key, int velocity, unsigned rate, unsigned gate) {
+// its kit lane's own. `offset`: ticks after the arp's tick it plays at.
+void EngineHost::arp_write(unsigned t, Slot& slot, int key, int velocity, unsigned rate, unsigned gate, int32_t offset) {
     const auto& p = *patterns[t][slot.pattern];
-    const int64_t elapsed = int32_t(arp_origin + arp_ticks * arp_tick_ticks - slot.start); // the arp's clock in the sequencer's ticks
+    const int64_t elapsed = int32_t(arp_origin + arp_ticks * arp_tick_ticks - slot.start) + int64_t(offset); // the arp's clock in the sequencer's ticks
     auto in = [&](uint32_t loop) { int64_t n = elapsed % int64_t(loop); return uint32_t(n < 0 ? n + int64_t(loop) : n); };
     const uint32_t length = std::max<uint32_t>(p.length, 1), lane = p.lane_length(unsigned(key) & 0xff);
     uint32_t at = in(length), from = 0, span = 0, loop = length, end = length, base = 0;
@@ -2962,7 +3221,7 @@ void EngineHost::ext_release(uint64_t at) {
         // Far behind the clock (a tempo jump), past swing's late sixteenths: a sixteenth more each pulse, played at once,
         // until it has caught up (a beat behind plays its 960 ticks over a few pulses, not in one block).
         uint32_t allowed = ext_base + (ext_clocks - 1) * ext_pulse_ticks;
-        if (running && !count_left && tick_now + 4 * ext_pulse_ticks < allowed)
+        if (running && !count_left && tick_now + (stock_sync ? 0 : 4 * ext_pulse_ticks) < allowed) // use_stock_sync(): behind at all
             until_tick = std::min(until_tick, -double(std::min(allowed - tick_now, sixteenth_ticks)) * tick_length());
     }
 }
@@ -3141,7 +3400,7 @@ void EngineHost::play_event(unsigned t, Slot& slot, const Pattern& pattern, size
     unsigned hits = e.hits();
     bool legato = hits == 1 && (e.flags & (step_slide | step_tie));
     double each = double(e.length) / hits;
-    double ticks = each - std::min<double>(pattern.q(), each) * 0.1;
+    double ticks = each - (stock_pads ? 0.0 : std::min<double>(pattern.q(), each) * 0.1); // the stock app holds it for its length
     if (legato) {
         size_t next = n + 1;
         while (next < events.size() && events[next].tick == at) ++next;
@@ -3192,6 +3451,8 @@ void EngineHost::tick() {
         if (done % beat == 0) {
             click_env = 1; click_phase = 0; click_wait = pdc.total; // as late as what it counts (roadmap P4)
             click_step = (done == 0 ? 1568.0f : 1046.0f) / dsp::sample_rate();
+            click_accent = done == 0 ? 1.0f : 0.6f; click_pulse = stock_click ? unsigned(std::lround(dsp::sample_rate() / 1000.0)) : 0;
+            if (stock_click) click_wait += block_at; // on its tick's frame, not the block's first
             click_fall = std::pow(0.9985f, dsp::model_rate / dsp::sample_rate());
             count_beat.store(done / beat + 1, std::memory_order_relaxed);
         }
@@ -3222,6 +3483,8 @@ void EngineHost::tick() {
     if (click && tick_now % beat == 0) {
         click_env = 1; click_phase = 0; click_wait = pdc.total; // as late as what it counts (roadmap P4)
         click_step = (tick_now % bar == 0 ? 1568.0f : 1046.0f) / dsp::sample_rate();
+        click_accent = tick_now % bar == 0 ? 1.0f : 0.6f; click_pulse = stock_click ? unsigned(std::lround(dsp::sample_rate() / 1000.0)) : 0;
+        if (stock_click) click_wait += block_at; // on its tick's frame, not the block's first
         click_fall = std::pow(0.9985f, dsp::model_rate / dsp::sample_rate());
     }
     // A pattern render ends after its ticks, on the frame.
@@ -3238,6 +3501,7 @@ void EngineHost::tick() {
         for (unsigned t = 0; t < track_count; ++t)
             if (waits_on(t) && (tick_now >= wait_due[t] || wait_due[t] - tick_now > wait_grid[t])) mutes_due(int(t));
     if (song_mode && !song.tempo.empty()) follow_lane(); // roadmap P5: the tempo lane, this tick's tempo before its length
+    if (!song_mode) follow_pattern_tempo(); // a pattern's own tempo changes, likewise (Pattern::tempos)
     if (!song_mode) // roadmap P5: follow actions due on this tick, before the tick's notes (a launch waiting for its bar first)
         for (unsigned t = 0; t < track_count; ++t) {
             auto& slot = slots[t];
@@ -3307,7 +3571,8 @@ void EngineHost::play_tick_notes(unsigned t, Slot& slot, uint32_t at_tick, unsig
     if (edit_loop(t, length, from, span)) { at = from + elapsed % span; pass = elapsed / span; end = from + span; base = slot.loop_from; } // its bars over and over
     // The ticks this one plays: itself, or with a direction (model/step_order.h) its place in the step the order puts here.
     const DirectedTick here = directed(t, pattern, at, end, base, pass);
-    if (slot.engine && (at == 0 || !pattern.motion.empty() || slot.locks_on)) play_motion(t, slot, pattern, here.from, here.to, at == 0);
+    if (slot.engine && (at == 0 || !pattern.motion.empty() || slot.locks_on || slot.ramps_on || slot.ramps_stale))
+        play_motion(t, slot, pattern, here.from, here.to, at == 0);
     const auto& events = pattern.events;
     Slot::Held holding; // this tick's own Slide or Tie, for the notes of a later one
     bool lanes = !pattern.lanes.empty();
@@ -3419,6 +3684,22 @@ void EngineHost::knob_command(const Command& c) {
     case 1: knob.set_param(c.pattern, c.value); knob_in.set_param(c.pattern, c.value); break;
     case 2: knob_heard = c.value & 1; knob_rec = (c.value & 2) != 0; break;
     case 3: knob_tracks = uint16_t(c.position); break;
+    case 5: // the stock app's Knob FX insert (use_stock_pads()): its effect, `position` 1 on, 2 bypassed; its values reset
+        stock_knob.on = c.position & 1; stock_knob.bypass = (c.position & 2) != 0;
+        if (c.value >= 0 && unsigned(c.value) < stock_knob_fx_count && stock_knob.fx != unsigned(c.value)) {
+            stock_knob.fx = uint8_t(c.value);
+            stock_knob.values = stock_knob_defaults(stock_knob.fx);
+        }
+        if (stock_pads) stock_knob_setup();
+        return;
+    case 6: stock_knob_low = uint16_t(c.value); return; // a value's low 16 bits
+    case 7: { // its high ones: value `pattern` of the insert's effect
+        const uint32_t bits = uint32_t(stock_knob_low) | (uint32_t(uint16_t(c.value)) << 16);
+        float v;
+        std::memcpy(&v, &bits, 4);
+        if (c.pattern < stock_knob.values.size() && v >= 0 && v <= 1) { stock_knob.values[c.pattern] = v; if (stock_pads) stock_knob_apply(); }
+        return;
+    }
     case 4: {
         if (c.track >= track_count || c.pattern > 3) break;
         auto& word = knob_pads[c.track][c.pattern / 2];
@@ -3443,6 +3724,7 @@ void EngineHost::render(int32_t* out, unsigned frames, float volume, const int32
 #endif
     }
     blocks_seen.fetch_add(1, std::memory_order_relaxed);
+    if (stock_pads && stock_knob_rate != dsp::sample_rate()) stock_knob_setup(); // a new rate (its tables made in use_stock_pads())
     // Whether a monitor wanted USB-C in this block (direct monitoring plays it then), however the block ends.
     usb_wanted = false; usb_want_l = usb_want_r = 0;
     struct HeardUsb {
@@ -3661,6 +3943,7 @@ void EngineHost::render(int32_t* out, unsigned frames, float volume, const int32
                 const unsigned t = unsigned(&slot - slots.data());
                 slot.sampler.set_stem_out(pad_stem_ring ? pad_stem_ring->pad_rows(t) : nullptr, pad_stem_rows.get(), block, done);
                 for (unsigned n = 0; n < sub_count; ++n) slot.sampler.set_sub_out(n, slot.pad_subs->l[n] + done, slot.pad_subs->r[n] + done);
+                if (slot.stock_knob_io) slot.sampler.set_stock_knob_out(slot.stock_knob_io->l + done, slot.stock_knob_io->r + done);
             }
         }
         cuts[cut_count++] = uint16_t(done); // a run starts here (at most one a frame)
@@ -3678,6 +3961,7 @@ void EngineHost::render(int32_t* out, unsigned frames, float volume, const int32
             effect_clock_now = heard;
             if (slot.engine == &slot.sampler) {
                 slot.knob_pad_fed |= slot.sampler.knob_fed(); slot.send_pad_fed |= slot.sampler.sends_fed(); slot.sub_pad_fed |= slot.sampler.subs_fed();
+        slot.stock_knob_fed |= slot.sampler.stock_knob_fed();
             }
             if (plug_keyed == int(t)) plugin_key(slot, done, n);
             track_ns[t] += uint32_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -3780,6 +4064,20 @@ void EngineHost::render(int32_t* out, unsigned frames, float volume, const int32
         if (slot.print_fed && !post) { // as the engine would have played (the print has a mono engine on both sides)
             const float u = slot.engine->stereo() ? 1.0f : pan_centre;
             for (unsigned f = 0; f < frames; ++f) { slot.left[f] += slot.print_l[f] * u; slot.right[f] += slot.print_r[f] * u; }
+        }
+        if (slot.stock_knob_io && slot.engine == &slot.sampler) { // the stock app's Knob FX insert: its pads, through it, join the kit
+            auto& io = *slot.stock_knob_io;
+            if (slot.stock_knob_effect.kind() != EffectKind::None) { // Melodee's stand-in; resting while it hears silence
+                if (slot.stock_knob_fed) slot.stock_knob_effect.process(io.l, io.r, frames);
+                else slot.stock_knob_effect.process_silent(io.l, io.r, frames);
+            }
+            slot.stock_knob_fed = false;
+            for (unsigned f = 0; f < frames; ++f) {
+                float l = io.l[f], r = io.r[f];
+                slot.stock_knob.process(l, r);
+                slot.left[f] += l; slot.right[f] += r;
+            }
+            std::fill(io.l, io.l + frames, 0.0f); std::fill(io.r, io.r + frames, 0.0f);
         }
         if (!(asleep && post)) run_chain(t, slot.left, slot.right, frames);
         if (frozen && !asleep && post) peak_of();
@@ -4175,17 +4473,42 @@ void EngineHost::render(int32_t* out, unsigned frames, float volume, const int32
     }
     run_chain(master_chain, master_l, master_r, frames);
     if (punch_target == 255) punch.process(master_l, master_r, frames);
-    // Flex Beat over the whole master: a bar, then Empty again (One Shot) or the same again (Loop).
-    if (flex_pad && flex.on()) {
+    // Flex Beat over the whole master: a bar, then Empty again (One Shot) or the same again (Loop). Or the stock app's
+    // shapes, at the song's place in the bar.
+    if (stock_flex) {
+        const double bar_quarters = double(std::max(bar, 1u)) / ticks_per_quarter;
+        stock_flex->process(master_l, master_r, frames, fx_clock->playing, fx_clock->song, fx_clock->quarter, bar_quarters, dsp::sample_rate());
+        flex_now.store(stock_flex->sounding(), std::memory_order_relaxed);
+    } else if (flex_pad && flex.on()) {
         flex_left -= frames;
         if (flex_left <= 0) {
             if (flex_mode) start_flex();
             else { flex.stop(); flex_pad = 0; flex_now.store(0, std::memory_order_relaxed); }
         }
     }
-    flex.process(master_l, master_r, frames); // held or not: its history always holds what just played (run_live())
+    if (!stock_flex) flex.process(master_l, master_r, frames); // held or not: its history always holds what just played (run_live())
     run_live(255, master_l, master_r, frames);
-    comp.process(master_l, master_r, frames); // the master compressor (Shift + Pad 5), before main volume
+    if (stock_comp) { // the stock app's Compressor in place of Melodee's, and its page's meters
+        if (stock_comp_rate != dsp::sample_rate()) { // a new rate: its makeup's ring has the room (reserved)
+            stock_comp_rate = dsp::sample_rate();
+            stock_comp->prepare(stock_comp_rate, stock::ColorCompressor::block);
+        }
+        const float fall = std::pow(10.0f, -3.0f * float(frames) / stock_comp_rate); // 60 dB a second
+        auto peaks = [&](unsigned at) {
+            float l = 0, r = 0;
+            for (unsigned f = 0; f < frames; ++f) { l = std::max(l, std::fabs(master_l[f])); r = std::max(r, std::fabs(master_r[f])); }
+            comp_peaks[at] = std::max(l, comp_peaks[at] * fall);
+            comp_peaks[at + 1] = std::max(r, comp_peaks[at + 1] * fall);
+            comp_meter[at].store(comp_peaks[at], std::memory_order_relaxed);
+            comp_meter[at + 1].store(comp_peaks[at + 1], std::memory_order_relaxed);
+        };
+        peaks(0);
+        stock_comp->process(master_l, master_r, frames);
+        peaks(2);
+        comp_meter[4].store(stock_comp->gain_now(), std::memory_order_relaxed);
+    } else {
+        comp.process(master_l, master_r, frames); // the master compressor (Shift + Pad 5), before main volume
+    }
     if (loops.on()) { // the mix as a loop records it (as Resample hears it)
         std::copy(master_l, master_l + frames, source_l[looper::source_mix]);
         std::copy(master_r, master_r + frames, source_r[looper::source_mix]);
@@ -4218,7 +4541,21 @@ void EngineHost::render(int32_t* out, unsigned frames, float volume, const int32
         }
         meter(in_levels[0], in_l); meter(in_levels[1], in_r);
     }
-    recall_ring.write(record_l, record_r, frames);
+    { // Audio Recall's ring: the source, or with RecallMix the mix as Resample takes it whatever the source. What came in
+        // before another source (a track: another one or tap) is not recalled with it.
+        const unsigned source = source_now.load(std::memory_order_relaxed);
+        const bool mix = recall_mix.load(std::memory_order_relaxed) || source == unsigned(InputSource::Resample);
+        uint32_t key = mix ? unsigned(InputSource::Resample) : source;
+        if (!mix && source == unsigned(InputSource::Track))
+            key |= source_track.load(std::memory_order_relaxed) << 8 | unsigned(source_post.load(std::memory_order_relaxed)) << 16;
+        if (key != ring_key) { recall_ring.restart(); ring_key = key; }
+        if (mix && source != unsigned(InputSource::Resample)) { // the mix before main volume, at the input's gain
+            for (unsigned f = 0; f < frames; ++f) { ring_l[f] = master_l[f] * record_gain; ring_r[f] = master_r[f] * record_gain; }
+            recall_ring.write(ring_l, ring_r, frames);
+        } else {
+            recall_ring.write(record_l, record_r, frames);
+        }
+    }
     keep_sources(input, usb, frames);
     if (stems && usb_submixes.load(std::memory_order_relaxed)) // USB out: the submixes in the stems' rows, a pair each
         for (unsigned n = 0; n < sub_count && 2 * n + 1 < track_count; ++n) {
@@ -4242,7 +4579,14 @@ void EngineHost::render(int32_t* out, unsigned frames, float volume, const int32
     float peak = 0, out_l = meter_from(out_levels[0]), out_r = meter_from(out_levels[1]);
     for (unsigned f = 0; f < frames; ++f) {
         if (click_wait) --click_wait;
-        else if (click_env > 0.0005f) { // a short blip on top of the mix
+        else if (stock_click) { // the stock app's: a millisecond's pulse, 0.6 off the bar's first beat, its level as Volume's dB (40 log10 v + 6)
+            if (click_pulse) {
+                const float pulse = click_accent * 1.9952623f * click_level * click_level;
+                master_l[f] += pulse; master_r[f] += pulse;
+                --click_pulse;
+            }
+            click_env = 0;
+        } else if (click_env > 0.0005f) { // a short blip on top of the mix
             float blip = std::sin(2 * dsp::pi * click_phase) * click_env * click_level * 0.5f;
             click_phase += click_step; click_phase -= std::floor(click_phase);
             click_env *= click_fall;

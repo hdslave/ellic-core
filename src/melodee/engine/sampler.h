@@ -6,6 +6,7 @@
 #include "melodee/engine/engine.h"
 #include "melodee/engine/punch.h"
 #include "melodee/engine/sample_data.h"
+#include "melodee/engine/stock_pad.h"
 #include "melodee/engine/stream_pager.h"
 #include "melodee/engine/voice_tap.h"
 #include "melodee/model/chop_slices.h"
@@ -35,6 +36,23 @@ enum Param : int8_t {
     FollowHow, PitchHow,                        // Follow: Beats / Tones / Tape; a pitch change moves speed or is stretched
     Count
 };
+}
+
+// The kit's volume (Level) at the stock app's step (Track::kit_step): its own while Level is its nearest, else Level's
+// nearest; Level set from a step; as an MPC track volume (0..1, 1 is +6 dB).
+inline int kit_stock_step(const Track& t) {
+    const int level = t.params[sampler::Level];
+    if (t.kit_step != no_step && melodee_of_step(StockValue::Volume, t.kit_step) == level) return t.kit_step;
+    return step_of_melodee(StockValue::Volume, level);
+}
+inline void set_kit_stock_step(Track& t, int n) {
+    t.kit_step = uint8_t(std::clamp(n, 0, 100));
+    t.params[sampler::Level] = int16_t(melodee_of_step(StockValue::Volume, t.kit_step));
+}
+inline double kit_fraction(const Track& t) {
+    const int level = t.params[sampler::Level];
+    if (t.kit_step != no_step && melodee_of_step(StockValue::Volume, t.kit_step) == level) return t.kit_step / 100.0;
+    return volume_of_level(unsigned(std::max(level, 0)));
 }
 
 class SamplerEngine final : public Engine {
@@ -113,6 +131,15 @@ public:
     // instrument pad plays key 60 + its pitch + those (zones_on()); a kit's notes are pads (pad_note()). A single
     // sample with a note of its own plays from that note instead: k - set_keyed_root()'s key (model/scales.h keyed_root()).
     void set_keyed(bool on) { keyed = on; }
+    // A kit's pads as the stock MPC Sample app plays them (sample-purist's Purist; engine/stock_pad.h): its pad filter
+    // (Classic wide open heard, the file's other filter types of PadSound::stock_type), its envelopes, a balance for pan, the
+    // kit's volume as a straight gain and the pitch in single precision. Off (Melodee): as before.
+    void set_stock(bool on) { stock = on; }
+    // Under set_stock(): where the kit's pads that pass the stock app's Knob FX insert play (not PadSound::stock_direct;
+    // nullptr: every pad into the kit), for the host to filter as the stock app does (EngineHost::use_stock_pads()).
+    void set_stock_knob_out(float* l, float* r) { stock_knob_l = l; stock_knob_r = r; }
+    bool stock_knob_fed() const { return stock_knob_used; }
+    bool stock_sound() const { return stock; }
     // A change lets go of what is held: its note offs would no longer find it.
     void set_keyed_root(int key) {
         key = std::clamp(key, 0, 127);
@@ -275,6 +302,10 @@ private:
         float k1 = 1.4f, k2 = 1.4f, fg = 0.1f;
         float fs[2][2][2] {};               // [stage][side][s1, s2]
         unsigned since_tune = 0;
+        stock::Filter stock_filter;         // set_stock(): the stock app's filter in place of the stages above
+        bool draining = false;              // set_stock(): past its end, its filter rings out on silence (drain())
+        uint32_t drained = 0;
+        float stock_cutoff = 1, stock_reso = 0, stock_depth = 0; // its cutoff and resonance 0..1, how far its envelope opens it
         dsp::Envelope filter_env;
         dsp::Envelope::Shape filter_shape;
         // What its pad and the kit ask of it now (aim): a turned knob, Motion, a modulator or the tempo moves these
@@ -354,6 +385,10 @@ private:
     static float edge_gain(const Voice& v, double at);                // the region edges' fades, 0..1
     static void seam(const Voice& v, const float* l, const float* r, double at, float& out_l, float& out_r); // a loop's crossfade
     void voice_out(Voice& v, float l, float r, float a, float left_frames, float* to_l, float* to_r, unsigned f);
+    // The stock app (set_stock()): a voice at its end with a filter plays its filter on silence to the end of the 64
+    // frames it ended in (the ring after the sound), as the stock app's voices play out the block they end in.
+    bool start_drain(Voice& v);
+    void drain(Voice& v, float* to_l, float* to_r, unsigned from, unsigned frames);
     // A kit voice's next `frames` without anything to check frame by frame (no glide, duck, choke, seam, and clear of
     // its edge fades and tail): run_plain() plays them in a shorter loop, sample for sample as the full one would.
     bool plain_run(const Voice& v, unsigned frames) const;
@@ -417,6 +452,10 @@ private:
     std::array<uint8_t, 128> cc_values {};  // issue 66: each controller as last heard
     std::array<uint64_t, 2> cc_heard {};    // and which have been
     bool keyed = false; // set_keyed()
+    bool stock = false; // set_stock()
+    float* stock_knob_l = nullptr;
+    float* stock_knob_r = nullptr;
+    bool stock_knob_used = false;
     int keyed_root = 60; // set_keyed_root()
     int keyed_note(int key) const;
     void release_key(int key); // note_off() in the kit's encoding

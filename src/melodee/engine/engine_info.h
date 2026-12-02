@@ -182,6 +182,7 @@ bool bipolar(const ParamInfo& p);
 
 // Exponential scales shared by the UI and the DSP.
 float time_seconds(int value); // Format::Time
+float time_seconds_at(float value); // the same between its whole values (a pad's stock steps, model/sampler.h)
 std::string decibels(int level); // Format::Level: "-inf", "-74.0" .. "+6.0"
 float rate_hertz(int value);   // Format::Rate
 

@@ -240,6 +240,7 @@ std::string decibels(int level) {
 }
 
 float time_seconds(int value) { return 0.001f * std::pow(10000.0f, std::clamp(value, 0, 100) / 100.0f); }
+float time_seconds_at(float value) { return 0.001f * std::pow(10000.0f, std::clamp(value, 0.0f, 100.0f) / 100.0f); }
 float rate_hertz(int value) { return 0.05f * std::pow(600.0f, std::clamp(value, 0, 100) / 100.0f); }
 
 Shown show(const ParamInfo& p, int v) {
