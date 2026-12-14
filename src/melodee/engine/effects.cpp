@@ -154,7 +154,15 @@ void Effect::update() {
         damp = dsp::fall_per_frame(pct(2) * (current == K::Plate ? 0.3f : 0.6f)); // the combs' low pass, its corner at any rate
         mix = pct(3);
         predelay = std::min(pre_length - 1, unsigned(pct(4) * 0.1f * fs()));
-        if (current == K::Shimmer) { predelay = 0; d = pct(4) * 0.5f; } // how much of the octave goes round again
+        if (current == K::Shimmer) {
+            predelay = 0;
+            // How much of the octave goes round again. The four combs raise the lowest frequencies the most, 0.03 of the
+            // input each over 1 - feedback, and an octave up hardly moves those: past a gain of 1 round the loop the
+            // sound grew for ever. So the loop's gain stays at 0.9 or less, and a high pass at 30 Hz (e, in
+            // frames_of()) keeps out a steady offset, which is its own octave up.
+            d = std::min(pct(4) * 0.5f, 0.9f * (1 - feedback) / (4 * 0.03f));
+            e = 1 - std::exp(-two_pi * 30 / fs());
+        }
         window = 2048.0f * dsp::device_frames(); // Shimmer's grains, 46 ms at any rate
         break;
     }
@@ -189,6 +197,11 @@ void Effect::update() {
         mix = pct(2);
         b = 1 - std::exp(-two_pi * (800 + pct(current == K::TapeEcho ? 4 : 3) * 9000) / fs()); // tone: lowpass in the loop
         c = current == K::TapeEcho ? pct(3) : 0;                       // wow
+        if (current == K::TapeEcho) { // the drive into its saturation: 1.2, less where the echoes would never end
+            float loop = a * 1.2f; // a repeat's level over the one before: 0.9 at FEEDBACK 75, then on to 0.97 at 95
+            if (loop > 0.9f) loop = 0.9f + (loop - 0.9f) * (0.07f / 0.24f);
+            e = a > 0 ? loop / a : 1.2f;
+        }
         break;
     case K::Chorus: case K::Flanger:
         a = rate_hertz(p[0]); b = pct(1);
@@ -430,8 +443,9 @@ void Effect::frames_of(float* left, float* right, unsigned frames, const float* 
             ++write;
             break;
         case K::Shimmer: {
-            // The reverb hears the input and its own sound an octave up.
-            wet_l = l + shimmer_l * d; wet_r = r + shimmer_r * d;
+            // The reverb hears the input and its own sound an octave up, through the high pass (state: what it takes out).
+            state[0] += (shimmer_l - state[0]) * e; state[1] += (shimmer_r - state[1]) * e;
+            wet_l = l + (shimmer_l - state[0]) * d; wet_r = r + (shimmer_r - state[1]) * d;
             reverb(wet_l, wet_r);
             ++write;
             // Octave up: two taps read twice as fast as the line is written,
@@ -537,7 +551,7 @@ void Effect::frames_of(float* left, float* right, unsigned frames, const float* 
             float dl = delayed(line_l, write, back), dr = delayed(line_r, write, back);
             tone_l += (dl - tone_l) * b; tone_r += (dr - tone_r) * b;
             float fl = tone_l * a, fr = tone_r * a;
-            if (Kind == K::TapeEcho) { fl = dsp::soft_clip(fl * 1.2f); fr = dsp::soft_clip(fr * 1.2f); }
+            if (Kind == K::TapeEcho) { fl = dsp::soft_clip(fl * e); fr = dsp::soft_clip(fr * e); }
             if (Kind == K::PingPong) { line_l[write] = (l + r) * 0.5f + fr; line_r[write] = fl; }
             else { line_l[write] = l + fl; line_r[write] = r + fr; }
             wet_l = dl; wet_r = dr;

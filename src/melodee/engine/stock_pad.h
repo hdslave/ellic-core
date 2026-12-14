@@ -16,12 +16,16 @@
 // low pass with its own Q. The one-pole high pass is the stock app's filter type 6, which its Filter page shows as Off.
 // The file's other types (Low 1, 6 and 8, High 6 and 8, Band 6 and 8, Band Stop and Band Boost 2-8) are the same
 // state-variable filter in 3 or 4 stages (the Q of each the n-th root of the 2-pole's), or Low 1's own one-pole form.
+// Vocal 1-3 are four band passes side by side, each at its own place from the cutoff, summed with their own gains.
+// Model 1 and 3 are 4- and 3-stage one-pole ladders with feedback, run twice a frame and clipped at +-1; Model 2 two
+// state-variable stages, the second fed the first's low pass through a polynomial.
 namespace melodee::stock {
 
 enum class FilterKind : uint8_t { Off, Classic, Lp2, Lp4, Hp2, Hp4, Bp2, Bp4, Hp1,
-                                  Lp1, Lp6, Lp8, Hp6, Hp8, Bp6, Bp8, Bs2, Bs4, Bs6, Bs8, Bb2, Bb4, Bb6, Bb8 };
+                                  Lp1, Lp6, Lp8, Hp6, Hp8, Bp6, Bp8, Bs2, Bs4, Bs6, Bs8, Bb2, Bb4, Bb6, Bb8,
+                                  Vocal1, Vocal2, Vocal3, Model1, Model2, Model3 };
 // The kind a project file's filterType plays as (1-5 Low 1-8, 6-10 High 1-8, 11-14 Band 2-8, 15-18 Band Stop 2-8,
-// 19-22 Band Boost 2-8, 29 Classic); Off for none and for the model and vocal types (23-28), not made.
+// 19-22 Band Boost 2-8, 23-25 Model 1-3, 26-28 Vocal 1-3, 29 Classic); Off for none.
 FilterKind kind_of_type(int type);
 
 struct FilterTables {
@@ -29,6 +33,7 @@ struct FilterTables {
     std::array<float, 1025> two_pole {}; // 2 tan(pi f / 2 rate): the state-variable filter's g, run at twice the rate
     std::array<float, 1025> one_pole {}; // (1 - sin w) / cos w, w = 2 pi f / rate: the one-pole high pass
     std::array<float, 1025> low_one {};  // c - 1 + sqrt((3 - c)(1 - c)), c = cos w: Low 1's coefficient
+    std::array<float, 1025> ladder {};   // 1 - exp(-pi f / rate): Model 1 and 3's one-pole coefficient
     float glide = 0;                     // the coefficients' glide a frame: exp(-2 pi 1000 / (1.5 rate))
 };
 // The tables at `rate` (made once a rate, kept; not for the audio thread's first call at a new rate).
@@ -51,6 +56,14 @@ private:
     void coefficients(float cutoff, float reso, float& g, float& k, float& d) const;
     float run(Side& s, float x, float g, float k, float d) const;
     float cascade(Side& s, float x, float g, float k, float d) const; // the 3- and 4-stage types and Band Stop / Boost
+    void vocal_coefficients(float cutoff, float reso);
+    void model_coefficients(float cutoff, float reso, float& c0, float& c1, float& c2) const;
+    void model(float& left, float& right);
+    float mc[3] {}, mc_to[3] {}; // Model 1-3: their three coefficients now (gliding) and where to
+    float ms[2][4] {};           // Model 1-3: each side's stages
+    float vocal(Side& s, float x) const;
+    std::array<float, 4> vg {}, vd {}; // Vocal 1-3: each band's g and 1 / (1 + h (k + h)), h = g / 2
+    float vk = 0;
     FilterKind type = FilterKind::Off;
     bool one_channel = false;
     const FilterTables* tables = nullptr;

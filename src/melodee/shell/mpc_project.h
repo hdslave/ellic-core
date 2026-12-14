@@ -27,6 +27,9 @@ struct MpcImport {
     // The song (model/song_steps.h): its steps laid out in Song, steps left out (a sequence not in the file, or past
     // Song's room), and other songs with steps (Song holds one: the first).
     unsigned song_steps = 0, steps_left_out = 0, songs_left_out = 0;
+    // Purist's Knob FX (phase 9): a card VST2 effect's state as the file keeps it (JUCE's fxb), for its entry in
+    // Project::plugins to open with.
+    std::vector<std::pair<unsigned, std::vector<uint8_t>>> plugin_states;
 };
 
 // Where each part of a Melodee project read from an MPC project sits in the file, for writing changes back into it
@@ -75,7 +78,8 @@ std::string import_mpc_project(const std::vector<uint8_t>& file, const std::stri
                                MpcProjectMap* map = nullptr, bool stock_steps = false);
 
 // A pad of more than one layer plays them as an instrument named "<project>#<track>.<pad>"
-// (shell/mpc_program.h): the project's such pads, by "<track>.<pad>", their layers as a drum program's tags.
+// (shell/mpc_program.h): the project's pads with a sample, those of one layer too (a layered pad may play them with
+// it), by "<track>.<pad>", their layers as a drum program's tags.
 std::map<std::string, KeygroupInstrument> mpc_project_pads(const std::vector<uint8_t>& file, const std::string& path);
 
 // An MPC 3 program in JSON (an .xty track's, or a gzip .xpm) as the tree .xpm programs read into

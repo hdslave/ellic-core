@@ -6,6 +6,7 @@
 #include "melodee/engine/engine_info.h"
 #include "melodee/engine/pad_fx_info.h"
 #include "melodee/engine/stock_knob_fx.h"
+#include "melodee/shell/stock_vst2.h"
 #include "melodee/engine/dsp.h"
 #include "melodee/engine/sample_data.h"
 #include "melodee/engine/sampler.h"
@@ -289,6 +290,17 @@ KeygroupTags layer_tags(const juce::var& layer, const std::string& data_folder) 
     return tags;
 }
 
+// The pads an instrument plays with it as an .xpm's SimultTarget1-4: MPC 3's simultPlayTargets value0-3, each an
+// absolute pad 1-128, or 0 for none (engine/keygroup.cpp keygroup_simult_targets()).
+void simult_tags(KeygroupTags& tags, const juce::var& instrument) {
+    const auto& simult = instrument["simultPlayTargets"];
+    if (!simult.isObject()) return;
+    for (int n = 0; n < 4; ++n) {
+        const auto key = "value" + std::to_string(n);
+        if (!simult[key.c_str()].isVoid()) tags["SimultTarget" + std::to_string(n + 1)] = std::to_string(integer(simult, key.c_str()));
+    }
+}
+
 // An instrument (a drum pad or a keygroup) as a program's <Instrument>, its layers' files in `data_folder`.
 KeygroupInstrument instrument_tags(const juce::var& instrument, int number_of, const std::string& data_folder) {
     const auto& synth = instrument["synthSection"];
@@ -328,6 +340,7 @@ KeygroupInstrument instrument_tags(const juce::var& instrument, int number_of, c
     t["FilterDecay"] = text(number(filter_env["Decay"], "value0"));
     t["FilterSustain"] = text(number(filter_env["Sustain"], "value0"));
     t["FilterRelease"] = text(number(filter_env["Release"], "value0"));
+    simult_tags(t, instrument);
     if (const auto* layers = instrument["layersv"].getArray())
         for (const auto& layer : *layers)
             if (names_file(layer)) made.layers.push_back(layer_tags(layer, data_folder));
@@ -448,6 +461,84 @@ const juce::var& clip_of(const juce::var& sequence, const juce::String& track) {
     return nothing;
 }
 
+// A pattern's length in pulses: its clip's own in a Clip Matrix row (clip_matrix_rows()), else its sequence's.
+double pulses_of(const juce::var& sequence, const juce::var& clip) {
+    if (clip.hasProperty("matrixPulses")) return number(clip, "matrixPulses", 3840);
+    return number(sequence, "lengthPulses", 3840);
+}
+
+// The tempo a Clip Matrix row without its own plays at (issue 131): the master tempo while it is on, else the
+// project's own sequence's, as the MPC plays it (a project kept masterTempo 128 beside its sequence's 115).
+double matrix_tempo(const juce::var& data) {
+    if (!flag(data, "masterTempoEnabled"))
+        if (const auto* list = data["sequences"].getArray())
+            for (const auto& entry : *list)
+                if (integer(entry, "key", -1) == integer(data, "currentSequence") && number(entry["value"], "bpm") > 0)
+                    return number(entry["value"], "bpm");
+    return number(data, "masterTempo", 120);
+}
+
+// The part of a Clip Matrix clip that plays over and over: its loop (loopStartPulses to loopEndPulses) when Loop is on,
+// else its start to its end (issue 131: a looped fill of one bar kept two, from start to end).
+std::pair<double, double> clip_span(const juce::var& clip) {
+    const double start = number(clip, "startPulses"), end = number(clip, "endPulses", start + 3840);
+    if (flag(clip, "loop") && clip.hasProperty("loopEndPulses")) {
+        const double from = number(clip, "loopStartPulses", start), to = number(clip, "loopEndPulses");
+        if (to > from) return {from, to};
+    }
+    return {start, end};
+}
+
+// MPC 3's Clip Matrix (engineMode "Clip Matrix", issue 96): the clips are in sharedClipMatrixData's rows, each a row of
+// clips by track name, and the project's one sequence holds none. Each row as a sequence: its name, its tempo
+// (matrix_tempo(), or the row's own), and each clip's span (clip_span(), events moved to 0), the row as long as its
+// longest clip and each clip keeping its own length (matrixPulses). Rows with no clip are left out.
+std::vector<juce::var> clip_matrix_rows(const juce::var& data) {
+    std::vector<juce::var> rows;
+    const auto* matrix = data["sharedClipMatrixData"].getArray();
+    if (!matrix) return rows;
+    for (const auto& row : *matrix) {
+        juce::Array<juce::var> clips;
+        double longest = 0;
+        if (const auto* list = row["clips"].getArray())
+            for (const auto& entry : *list) {
+                const auto& source = entry["value"];
+                const auto [start, end] = clip_span(source);
+                if (end <= start) continue;
+                juce::Array<juce::var> events;
+                if (const auto* from = source["eventList"]["events"].getArray())
+                    for (const auto& event : *from) {
+                        const double at = number(event, "time");
+                        if (at < start || at >= end) continue;
+                        auto* moved = new juce::DynamicObject(*event.getDynamicObject());
+                        moved->setProperty("time", at - start);
+                        events.add(juce::var(moved));
+                    }
+                auto* list_obj = new juce::DynamicObject(*source["eventList"].getDynamicObject());
+                list_obj->setProperty("events", events);
+                auto* clip = new juce::DynamicObject(*source.getDynamicObject());
+                clip->setProperty("eventList", juce::var(list_obj));
+                clip->setProperty("matrixPulses", end - start);
+                auto* keyed = new juce::DynamicObject();
+                keyed->setProperty("key", entry["key"]);
+                keyed->setProperty("value", juce::var(clip));
+                clips.add(juce::var(keyed));
+                longest = std::max(longest, end - start);
+            }
+        if (clips.isEmpty()) { rows.emplace_back(); continue; }
+        auto* sequence = new juce::DynamicObject();
+        sequence->setProperty("name", row["name"]);
+        const double tempo = number(row, "optionalTempo");
+        sequence->setProperty("bpm", tempo > 0 ? tempo : matrix_tempo(data));
+        sequence->setProperty("lengthPulses", longest);
+        juce::Array<juce::var> maps;
+        maps.add(juce::var(clips));
+        sequence->setProperty("trackClipMaps", maps);
+        rows.emplace_back(sequence);
+    }
+    return rows;
+}
+
 bool has_notes(const juce::var& clip) {
     if (const auto* events = clip["eventList"]["events"].getArray())
         for (const auto& event : *events)
@@ -553,7 +644,7 @@ std::map<std::string, KeygroupInstrument> mpc_project_pads(const std::vector<uin
         if (!instruments) continue;
         for (int n = 0; n < std::min(instruments->size(), mpc_pads); ++n) {
             const auto& instrument = instruments->getReference(n);
-            if (sounding_layers(instrument) < 2) continue;
+            if (!sounding_layers(instrument)) continue;
             pads[std::to_string(t) + "." + std::to_string(n + 1)] = instrument_tags(instrument, n + 1, data_folder);
         }
     }
@@ -639,6 +730,21 @@ std::string import_mpc_project(const std::vector<uint8_t>& file, const std::stri
             }
         }
 
+    // Clip Matrix (issue 96): its rows in place of the sequences, which hold no clips there.
+    const auto matrix = data["engineMode"].toString() == "Clip Matrix" ? clip_matrix_rows(data) : std::vector<juce::var> {};
+    bool matrix_clips = false;
+    for (const auto& row : matrix) matrix_clips = matrix_clips || row.isObject();
+    if (matrix_clips) {
+        sequences.clear();
+        if (map) map->sequence.fill(-1); // not written back: the file's rows are not sequences
+        report.over_limit = 0;
+        for (size_t n = 0; n < matrix.size(); ++n) {
+            if (!matrix[n].isObject()) continue;
+            if (n < pattern_count) sequences[unsigned(n)] = &matrix[n];
+            else ++report.over_limit;
+        }
+    }
+
     // Notes' Sample Slice modifiers: the slice itself (Absolute, as the MPC Sample saves it) or an offset (Relative).
     const bool slices_relative = data["modifierPlaybackProperties"]["Sample Slice"].toString() == "Relative";
     if (map) map->slices_relative = slices_relative;
@@ -684,7 +790,7 @@ std::string import_mpc_project(const std::vector<uint8_t>& file, const std::stri
             track.mix.mute = flag(mix, "mute") || flag(source, "mute");
             track.mix.solo = flag(mix, "solo");
             for (const auto& [n, sequence] : sequences)
-                patterns.at[index][n].length = uint32_t(std::clamp<int64_t>(int64_t(number(*sequence, "lengthPulses", 3840) / mpc_ticks_per_tick), 1, project.max_length()));
+                patterns.at[index][n].length = uint32_t(std::clamp<int64_t>(int64_t(pulses_of(*sequence, clip_of(*sequence, name)) / mpc_ticks_per_tick), 1, project.max_length()));
             for (const auto& [n, event] : firsts) {
                 const auto& audio = (*event)["audio"];
                 const std::string file = audio["sample"]["path"].toString().toStdString();
@@ -746,7 +852,7 @@ std::string import_mpc_project(const std::vector<uint8_t>& file, const std::stri
             ++report.pads;
             for (const auto& [n, sequence] : sequences) {
                 auto& pattern = patterns.at[index][n];
-                pattern.length = uint32_t(std::clamp<int64_t>(int64_t(number(*sequence, "lengthPulses", 3840) / mpc_ticks_per_tick), 1, project.max_length()));
+                pattern.length = uint32_t(std::clamp<int64_t>(int64_t(pulses_of(*sequence, clip_of(*sequence, name)) / mpc_ticks_per_tick), 1, project.max_length()));
                 pattern.free = false; // the sequence's length, notes or not
                 report.notes += read_keys(clip_of(*sequence, name), pattern);
             }
@@ -787,6 +893,8 @@ std::string import_mpc_project(const std::vector<uint8_t>& file, const std::stri
             const auto& instrument = instruments->getReference(n);
             const auto& layer = sounding_layer(instrument);
             if (layer.isVoid()) {
+                // An empty pad's route too: Knob FX's list turns every pad's (the stock app's: all 128).
+                if (stock_steps) track.pads[size_t(n)].stock_direct = integer(instrument["mixable"]["audioRoute"], "destination", 1) != 1;
                 // stock_steps: an empty pad's values as its instrument holds them, which a sample put on it starts from
                 const auto* layers = instrument["layersv"].getArray();
                 if (mapped && stock_steps && layers && !layers->isEmpty()) {
@@ -836,7 +944,7 @@ std::string import_mpc_project(const std::vector<uint8_t>& file, const std::stri
         }
         for (const auto& [n, sequence] : sequences) {
             auto& pattern = patterns.at[index][n];
-            pattern.length = uint32_t(std::clamp<int64_t>(int64_t(number(*sequence, "lengthPulses", 3840) / mpc_ticks_per_tick), 1, project.max_length()));
+            pattern.length = uint32_t(std::clamp<int64_t>(int64_t(pulses_of(*sequence, clip_of(*sequence, name)) / mpc_ticks_per_tick), 1, project.max_length()));
             pattern.free = false; // the sequence's length, notes or not
             report.notes += read_notes(clip_of(*sequence, name), pad_of_note, slices_relative, pattern, stock_steps);
             // The stock app's RT Swing (Purist): the clip's quantisation strength, played at 1/16 with 75 % swing.
@@ -958,12 +1066,37 @@ std::string import_mpc_project(const std::vector<uint8_t>& file, const std::stri
             if (!effects || effects->isEmpty()) return;
             const auto& effect = effects->getReference(0);
             const std::string state = effect["plugin"]["state"].toString().toStdString();
-            const int fx = stock_knob_fx_index(effect["plugin"]["description"]["name"].toString().toStdString(), state);
-            if (fx < 0) return;
+            const auto& description = effect["plugin"]["description"];
             Project::StockKnob k;
             k.on = true;
-            k.fx = uint8_t(fx);
             k.bypass = !flag(inserts, "insertsEnabled", true) || !flag(effect, "enable", true);
+            if (description["pluginFormatName"].toString() == "VST") {
+                // A card VST2 effect (phase 9): its plug-in from this card's list (shell/stock_vst2.h), with its state
+                // (JUCE's fxb) for the plug-in to open with; its parameters 0-23 as the knobs show them. A plug-in not
+                // on the card: none (the file keeps its insert as it is).
+                const int n = stock_vst2_find(description["fileOrIdentifier"].toString().toStdString());
+                unsigned entry = 0;
+                while (entry < max_plugins && project.plugins[entry].used()) ++entry;
+                if (n < 0 || entry >= max_plugins) return;
+                const auto& vst = stock_vst2_list()[size_t(n)];
+                auto& ref = project.plugins[entry];
+                ref = PluginRef {};
+                std::snprintf(ref.path, sizeof(ref.path), "%s", vst.path.c_str());
+                std::snprintf(ref.name, sizeof(ref.name), "%s", vst.name.c_str());
+                k.fx = uint8_t(stock_knob_fx_count + unsigned(n));
+                k.plugin = uint8_t(entry);
+                k.values = {};
+                const auto fxb = state_base64_decode(state);
+                std::vector<float> values;
+                if (read_vst2_fxb_values(fxb, int(effect["plugin"]["programNumber"]), values))
+                    for (size_t v = 0; v < values.size() && v < k.values.size(); ++v) k.values[v] = std::clamp(values[v], 0.0f, 1.0f);
+                if (!fxb.empty()) report.plugin_states.push_back({entry, fxb});
+                project.stock_knob = k;
+                return;
+            }
+            const int fx = stock_knob_fx_index(description["name"].toString().toStdString(), state);
+            if (fx < 0) return;
+            k.fx = uint8_t(fx);
             k.values = stock_knob_defaults(unsigned(fx));
             read_stock_knob_state(unsigned(fx), state, k.values);
             project.stock_knob = k;
@@ -971,15 +1104,23 @@ std::string import_mpc_project(const std::vector<uint8_t>& file, const std::stri
         }
     }();
 
-    // One time signature for every pattern, as in Melodee: the first sequence's.
+    // The project's time signature: the first sequence's. Under BPM per pattern (sequence tempos) each other sequence
+    // with another one keeps it as its pattern's own (issue 93).
+    auto signature_of = [&](const juce::var& sequence) -> int {
+        const auto* signatures = sequence["timeSignatureTrack"]["timeSignatures"].getArray();
+        if (!signatures || signatures->isEmpty()) return -1;
+        const auto& first = signatures->getReference(0);
+        int beat = integer(first, "beatLength", 960), unit = beat > 0 ? 3840 / beat : 4, beats = integer(first, "beatsPerBar", 4);
+        for (unsigned n = 0; n < time_signature_count; ++n)
+            if (time_signatures[n].beats == beats && time_signatures[n].unit == unit) return int(n);
+        return -1;
+    };
     if (!sequences.empty()) {
-        const auto* signatures = (*sequences.begin()->second)["timeSignatureTrack"]["timeSignatures"].getArray();
-        if (signatures && !signatures->isEmpty()) {
-            const auto& first = signatures->getReference(0);
-            int beat = integer(first, "beatLength", 960), unit = beat > 0 ? 3840 / beat : 4, beats = integer(first, "beatsPerBar", 4);
-            for (unsigned n = 0; n < time_signature_count; ++n)
-                if (time_signatures[n].beats == beats && time_signatures[n].unit == unit) project.signature = uint8_t(n);
-        }
+        if (int first = signature_of(*sequences.begin()->second); first >= 0) project.signature = uint8_t(first);
+        if (project.seq_tempo)
+            for (const auto& [n, sequence] : sequences)
+                if (int own = signature_of(*sequence); own >= 0 && own != int(project.signature) && n < pattern_count)
+                    project.pattern_signature[n] = uint8_t(own + 1);
     }
 
     // The stock app's Song (Purist): the first song's steps as they are, a sequence not in the file too (it plays as

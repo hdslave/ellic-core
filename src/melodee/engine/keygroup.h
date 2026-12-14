@@ -41,16 +41,27 @@ std::vector<const KeygroupTags*> keygroup_layers(const KeygroupInstrument& instr
 // The file a layer plays, relative to the program's folder: its SampleName and ".WAV".
 std::string keygroup_sample(const KeygroupTags& layer);
 
+// The pads a drum pad plays with it: its SimultTarget1-4 (1-128), each once. Empty when it links to none.
+std::vector<int> keygroup_simult_targets(const KeygroupInstrument& instrument);
+// The first of them as the kit's Pad Link (PadSound::link): 1-16 a pad of the same bank, 0 none or another bank's.
+uint8_t keygroup_pad_link(const KeygroupInstrument& instrument);
+// A kit's velocity layers over an instrument's own are spread over pads that play together. Those Pad Link cannot
+// reach (another bank's, or a second target) give their sounding layers to the pad that links to them, after its
+// own, with their pad's tune, volume and pan: a pad whose envelope, filter, sends or play differ stays out, as does
+// one that does not fit whole in `most` layers. A target keeps its own layers; a chain is followed once round.
+constexpr unsigned drum_simult_layers = 64; // eight MPC 3 pads of eight
+void keygroup_merge_simult(const std::vector<KeygroupInstrument*>& instruments, unsigned most = drum_simult_layers);
+
 // A drum program's pad as a kit pad: level, pan, tune, play, mono, mute group,
 // envelope, velocity and filter from the instrument; with one layer, that
 // layer's tune, region (frames of the source times `to_model`), loop and
 // direction too, the pad then playing its file alone.
 void keygroup_pad(const KeygroupInstrument& instrument, double to_model, PadSound& pad);
 
-// Roadmap P3: a drum pad of two to four layers as the kit pad's own layers,
+// Roadmap P3: a drum pad of two to eight layers as the kit pad's own layers,
 // over what keygroup_pad() (or an .xpj's pad) set: layer 1 is the pad's
 // sample, region, loop and direction, its tune, volume and pan folded into the
-// pad's; layers 2-4 play `slots[n]` with their tune, volume and pan as
+// pad's; layers 2-8 play `slots[n]` with their tune, volume and pan as
 // offsets from layer 1's and their velocities; ZonePlay picks Velocity, Cycle
 // or Random. `to_model[n]` scales a layer's frames to 44.1 kHz. False (the pad
 // untouched) when the pad does not fit: another layer count, or a note-off pad.

@@ -102,7 +102,8 @@ struct Bus {
     bool mute = false;  // the mixer: its return silent
 };
 // Chains are numbered for commands: tracks 0-15, buses 16-19, master 20, the Looper's L1-L4 21-24, the submixes
-// 25-32 (sub_chain; past chain_count, which counts the chains as they were before the mixer), then each kit pad's.
+// 25-32 (sub_chain; past chain_count, which counts the chains as they were before the mixer), the mixer's input 33,
+// then each kit pad's.
 constexpr unsigned bus_chain(unsigned bus) { return track_count + bus; }
 constexpr unsigned master_chain = track_count + bus_count;
 // The mixer's strips are numbered for files and commands: tracks 0-15, buses 16-19 and the master 20 as their
@@ -114,7 +115,8 @@ constexpr unsigned loop_chain(unsigned loop) { return master_chain + 1 + loop; }
 constexpr bool is_loop_chain(unsigned n) { return n > master_chain && n < master_chain + 1 + loop_tracks; }
 constexpr unsigned sub_chain(unsigned sub) { return chain_count + sub % sub_count; }
 constexpr bool is_sub_chain(unsigned n) { return n >= chain_count && n < chain_count + sub_count; }
-constexpr unsigned mix_chain_count = chain_count + sub_count; // every chain but the kit pads'
+constexpr unsigned input_chain = chain_count + sub_count;
+constexpr unsigned mix_chain_count = input_chain + 1; // every chain but the kit pads'
 // Each sampler pad's own chain follows: pad_chain(track, pad).
 constexpr unsigned pad_chain_base = mix_chain_count;
 constexpr unsigned pad_chain(unsigned track, unsigned pad) { return pad_chain_base + track * sampler_pads + pad; }
@@ -418,8 +420,8 @@ struct Track {
 // The track colour a track shows (0-15): the one picked for it (Track::colour), else its place's.
 inline unsigned track_colour_slot(const Track& track, unsigned index) { return track.colour ? (track.colour - 1u) % 16u : index % 16u; }
 
-// Time signatures the project can take (Shift + K2 on Patterns), as on the
-// MPC: every pattern shares it.
+// Time signatures the project can take (Shift + K2 on Patterns); under BPM per
+// pattern each pattern number may take its own (issue 93: pattern_signature).
 struct TimeSignature { uint8_t beats = 4, unit = 4; };
 constexpr TimeSignature time_signatures[] {
     {1, 4}, {2, 4}, {3, 4}, {4, 4}, {5, 4}, {6, 4}, {7, 4}, {8, 4}, {9, 4},
@@ -451,7 +453,9 @@ struct PluginRef {
     bool used() const { return path[0] != 0; }
 };
 
-static_assert(sample_slots >= track_count * sampler_pads * pad_layers, "a sample slot for every layer of every pad");
+// Not one for every layer of every pad (16384): a load with no slot free is refused ("Samples full"), and an MPC pad's
+// layers stay a streamed instrument (shell/mpc_program.h layers_from_programs()).
+static_assert(sample_slots >= track_count * sampler_pads * 4, "a sample slot for four layers of every pad");
 
 struct Project {
     // Made in project.cpp alone: inline, GCC 11 spent minutes at -O2 on a Project's construction in each file that
@@ -465,6 +469,9 @@ struct Project {
     bool seq_tempo = false;
     std::array<uint16_t, pattern_count> pattern_tempo {};
     uint8_t signature = common_time; // index into time_signatures
+    // Issue 93: with seq_tempo on (BPM per pattern), pattern n's own time signature too, index into time_signatures
+    // plus one; 0 none (it plays in the project's). Off, every pattern plays in the project's.
+    std::array<uint8_t, pattern_count> pattern_signature {};
     uint8_t swing = 50;     // percent, 50 is straight
     uint8_t root = 2;       // 0 C .. 11 B
     uint8_t scale = 0;      // index into scales()
@@ -482,13 +489,17 @@ struct Project {
     // values 0..1 in its state's order, and `bypass` when the insert is off (Knob FX's B3). Heard on the kit's pads
     // that go through the submix under EngineHost::use_stock_pads(), whether Knob FX is on or not, as the stock app
     // plays it. Melodee sets none.
+    // A card VST2 effect (phase 9: `fx` past the 28, shell/stock_vst2.h) plays the plug-in of `plugins[plugin]`, which
+    // keeps its own state; `values` then holds its parameters 0-23 as the knobs and its state last showed them.
     struct StockKnob {
         bool on = false, bypass = false;
         uint8_t fx = 9;                     // stock_knob_fx_lp
+        uint8_t plugin = no_plugin;         // a VST2 effect's entry in `plugins`
         std::array<float, 24> values {1.0f, 0.0f};
         float freq() const { return values[0]; }
         float res() const { return values[1]; }
-        bool operator==(const StockKnob& o) const { return on == o.on && bypass == o.bypass && fx == o.fx && values == o.values; }
+        bool vst2() const { return fx >= 28 && plugin < max_plugins; }
+        bool operator==(const StockKnob& o) const { return on == o.on && bypass == o.bypass && fx == o.fx && plugin == o.plugin && values == o.values; }
     };
     StockKnob stock_knob {};
     // The stock app's Compressor (Shift + Pad 5) as an .xpj keeps it, its "Color Compressor" insert on the outputs
@@ -557,7 +568,8 @@ struct Project {
     // are their own.
     std::array<Submix, sub_count> subs {};
     Strip master_strip, input_strip;
-    bool input_wet = false; // the mixer's input: takes, Audio Recall and the input meter after its strip (else before)
+    Chain input_fx {{}, track_slots}; // the mixer's input: its effects, before its strip
+    bool input_wet = false; // the mixer's input: takes, Audio Recall and the input meter after its chain and strip (else before)
     // A strip by its number (strip_input, strip_sub; tracks, buses and the master as their chains).
     Strip& strip(unsigned n) {
         if (n < track_count) return tracks[n].strip;
@@ -570,6 +582,7 @@ struct Project {
     Chain& chain(unsigned n) {
         if (n >= pad_chain_base) { n -= pad_chain_base; return tracks[(n / sampler_pads) % track_count].pad_fx.at[n % sampler_pads]; }
         if (is_sub_chain(n)) return subs[n - chain_count].fx;
+        if (n == input_chain) return input_fx;
         if (is_loop_chain(n)) return loop_fx[n - loop_chain(0)];
         return n < track_count ? tracks[n].fx : n < master_chain ? buses[n - track_count].fx : master;
     }
@@ -579,6 +592,15 @@ struct Project {
     unsigned bar_ticks() const { return bar_ticks_of(time_signature()); }
     unsigned beat_ticks() const { return ticks_per_quarter * 4 / time_signature().unit; }
     uint32_t max_length() const { return max_bars * bar_ticks(); }
+    // Issue 93: pattern n's (its number on every track): its own under BPM per pattern, else the project's.
+    unsigned signature_index(unsigned pattern) const {
+        unsigned own = pattern_signature[pattern % pattern_count];
+        return seq_tempo && own ? (own - 1) % time_signature_count : signature % time_signature_count;
+    }
+    TimeSignature time_signature(unsigned pattern) const { return time_signatures[signature_index(pattern)]; }
+    unsigned bar_ticks(unsigned pattern) const { return bar_ticks_of(time_signature(pattern)); }
+    unsigned beat_ticks(unsigned pattern) const { return ticks_per_quarter * 4 / time_signature(pattern).unit; }
+    uint32_t max_length(unsigned pattern) const { return max_bars * bar_ticks(pattern); }
     // The tempo pattern n plays at (tenths of a BPM).
     unsigned tempo_of(unsigned pattern) const {
         unsigned own = pattern_tempo[pattern % pattern_count];
@@ -590,7 +612,7 @@ struct Project {
 // takes none: plugin effects go on tracks, buses, the master and the loop tracks).
 // The mixer's settings in `project` that an export to another product's project does not carry: each strip that is
 // not flat, each used track sent to a submix, each submix with something of its own (a name, its mix or chain), each
-// bus muted. `routes`: the export carries the tracks' outputs and the submixes' level, pan, mute and solo (MPC 3), so
+// bus muted, the input's chain. `routes`: the export carries the tracks' outputs and the submixes' level, pan, mute and solo (MPC 3), so
 // only a submix's name, sends or chain count. 0: the export plays as Melodee does.
 inline unsigned mixer_left_out(const Project& project, bool routes = false) {
     unsigned n = 0;
@@ -602,6 +624,7 @@ inline unsigned mixer_left_out(const Project& project, bool routes = false) {
         n += sub.name[0] || sub.mix.sends != m.sends || sub.fx.count() > 0;
     }
     for (const auto& bus : project.buses) n += bus.mute;
+    n += project.input_fx.count() > 0;
     if (!routes) // a kit's pads sent to submixes (MPC 3 sends them to its own)
         for (const auto& t : project.tracks)
             if (t.engine == EngineKind::Sampler) for (const auto& pad : t.pads) n += pad.used() && pad.out;
@@ -609,6 +632,7 @@ inline unsigned mixer_left_out(const Project& project, bool routes = false) {
 }
 
 inline bool plugin_used_by(const Project& project, unsigned entry) {
+    if (project.stock_knob.on && project.stock_knob.vst2() && project.stock_knob.plugin == entry) return true; // Purist's Knob FX
     for (const auto& t : project.tracks)
         if (t.engine == EngineKind::Plugin && t.plugin == entry) return true;
     for (unsigned n = 0; n < mix_chain_count; ++n)

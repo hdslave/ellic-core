@@ -18,8 +18,14 @@ constexpr unsigned stock_knob_fx_count = 28;
 constexpr unsigned stock_knob_fx_lp = 9;      // "LP Filter": every stock project's insert, at Freq 1 and Res 0
 constexpr unsigned stock_knob_values = 24;    // parameters an effect's state holds, at most
 
-// The icon a list row has: delays and reverbs, filters, dynamics, drives, modulation, emulators.
-enum class StockKnobIcon : uint8_t { Space, Filter, Dynamics, Drive, Motion, Emulator };
+// The card's VST2 effects (shell/stock_vst2.h; phase 9) follow the 28 in the list: entry stock_knob_fx_count + n is
+// stock_vst2_list()'s n. The functions below take them too: their knobs as their plugin.json puts them, no value text
+// (the plug-in's own, which only it gives), no state (the plug-in keeps its own), no Melodee stand-in.
+unsigned stock_knob_list_count(); // the 28 and the card's VST2 effects
+inline bool stock_knob_is_vst2(unsigned fx) { return fx >= stock_knob_fx_count; }
+
+// The icon a list row has: delays and reverbs, filters, dynamics, drives, modulation, emulators; a card VST2 effect's.
+enum class StockKnobIcon : uint8_t { Space, Filter, Dynamics, Drive, Motion, Emulator, Plug };
 
 struct StockKnobFx {
     const char* name;       // in the list
@@ -35,7 +41,7 @@ struct StockKnobFx {
     // from the stock knobs (stock_knob_melodee()).
     EffectKind melodee;
 };
-const StockKnobFx& stock_knob_fx(unsigned index);
+const StockKnobFx& stock_knob_fx(unsigned index); // a VST2 effect: a blank entry (its own are stock_vst2_list()'s)
 // The list entry an insert is: its plug-in's name (the description's), and where three entries share one (AIR Reverb's
 // Small, Medium and Large), the one whose defaults its state's values not on a knob match. -1: none.
 int stock_knob_fx_index(const std::string& plugin, const std::string& state);
@@ -45,6 +51,9 @@ int stock_knob_param(unsigned fx, unsigned k);
 // The card's label ("-" where the knob has none) and the value as the screen shows it ("1/16D", "2.11 kHz", "50 %").
 std::string stock_knob_label(unsigned fx, unsigned k);
 std::string stock_knob_text(unsigned fx, unsigned k, float value);
+// How far the card's bar is filled at `value`: the value, or for a list its choice's place (Amp Sim's 0.25 of 11
+// choices: 1x12", the third of ten steps).
+float stock_knob_fill(unsigned fx, unsigned k, float value);
 // The value a knob's CC sets: CC / 127 in hundredths; a list's choice / (choices - 1).
 float stock_knob_from_cc(unsigned fx, unsigned k, int cc);
 

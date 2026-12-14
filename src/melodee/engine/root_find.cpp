@@ -17,7 +17,9 @@
 // chord (a minor chord never repeats exactly), is read as a chord instead: the
 // pitch classes of its spectrum's peaks matched to chord shapes window by
 // window, its root where the chord holds steady. A drum, a noise, a phrase of
-// several notes and a sound whose pitch glides have none: they play as a C.
+// several notes and a sound whose pitch glides have none: they play as a C. A hum
+// or a sung note, its pitch wandering over a room's noise, is read last
+// (voice_root()), only where neither of these finds a note.
 // Measured: of 172 multisampled synth notes (the auto sampler's, named by their
 // keys) 150 right, 22 none, none wrong; of 222 MPC factory basses, keys, pads
 // and stabs named with a note 203 right, 14 none, 5 another note (three of
@@ -71,17 +73,19 @@ std::vector<float> decimate(const std::vector<float>& mono, size_t frames) {
 
 // One window's pitch in Hz and how clearly it repeats (0..1); 0 Hz when it does not.
 struct Heard { float hz = 0, clarity = 0; };
-Heard window_pitch(const float* x, std::vector<Complex>& buffer, const std::vector<Complex>& twiddle, std::vector<float>& nsdf) {
-    for (unsigned n = 0; n < size; ++n) buffer[n] = n < window ? Complex(x[n], 0.0f) : Complex(0.0f, 0.0f);
+// `length` frames of x (the FFT's half at most); under `least` clear it has none.
+Heard window_pitch(const float* x, std::vector<Complex>& buffer, const std::vector<Complex>& twiddle, std::vector<float>& nsdf,
+                   unsigned length = window, float least = clear) {
+    for (unsigned n = 0; n < size; ++n) buffer[n] = n < length ? Complex(x[n], 0.0f) : Complex(0.0f, 0.0f);
     fft(buffer, twiddle);
     for (auto& z : buffer) z = Complex(std::norm(z), 0.0f); // its power; the inverse of it is the autocorrelation
     fft(buffer, twiddle);                                    // a real, even spectrum: forward is the inverse times `size`
-    const unsigned high = std::min(unsigned(std::ceil(rate / lowest_hz)), window / 2), low = unsigned(rate / highest_hz);
+    const unsigned high = std::min(unsigned(std::ceil(rate / lowest_hz)), length / 2), low = unsigned(rate / highest_hz);
     double m = 0;
-    for (unsigned n = 0; n < window; ++n) m += 2.0 * double(x[n]) * x[n];
+    for (unsigned n = 0; n < length; ++n) m += 2.0 * double(x[n]) * x[n];
     nsdf.assign(high + 2, 0.0f);
     for (unsigned lag = 0; lag < high + 2; ++lag) {
-        if (lag) m -= double(x[lag - 1]) * x[lag - 1] + double(x[window - lag]) * x[window - lag];
+        if (lag) m -= double(x[lag - 1]) * x[lag - 1] + double(x[length - lag]) * x[length - lag];
         nsdf[lag] = m > 1e-12 ? float(2.0 * buffer[lag].real() / size / m) : 0.0f;
     }
     // The peaks of each rise above zero after the first fall below it; the first within 0.9 of the highest is the
@@ -96,7 +100,7 @@ Heard window_pitch(const float* x, std::vector<Complex>& buffer, const std::vect
         for (; lag <= high && nsdf[lag] > 0; ++lag) if (!top || nsdf[lag] > nsdf[top]) top = lag;
         if (top >= 2 && top < high) { peaks.push_back(top); best = std::max(best, nsdf[top]); }
     }
-    if (best < clear) return {};
+    if (best < least) return {};
     for (unsigned top : peaks) {
         if (nsdf[top] < 0.9f * best) continue;
         if (top < low) return {}; // higher than the range: a later peak would be a multiple of it, a wrong note
@@ -227,11 +231,79 @@ SampleRoot chord_root(const std::vector<float>& x, const std::vector<unsigned>& 
     return out;
 }
 
-} // namespace
+// A hum or a held sung note (voice_root()): its pitch wanders further than a synth's, and a microphone adds the
+// room: rumble under it, noise in the pauses around it.
+constexpr float voice_lowest_hz = 70.0f, voice_highest_hz = 1100.0f;
+constexpr float wander = 1.0f;       // semitones either side of its middle
+constexpr float held = 0.8f;         // the share of its clear sound, by power, within that
+// How a voice is read: its windows, how clearly one must repeat, the share of the sound that must and how many windows
+// at least on the note. First as the other reads hear it; then a syllable or a chopped word, whose pitch holds for a
+// tenth of a second between slides, in windows half as long. That is for a part of a sample someone cut out alone
+// (a whole phrase or drum loop would hold a note by chance), and little of the sound need be clear: the slide into a
+// word's vowel is often its loudest. There each window counts by how clearly it repeats too (`by_clarity`): a loud slide
+// that barely does would outweigh the vowel.
+struct VoiceRead { unsigned length, hop; float least, counted; unsigned held_windows; bool by_clarity; };
+constexpr VoiceRead long_voice {window, hop, clear, counted, 6, false}, part_voice {window / 2, window / 16, 0.75f, 0.15f, 16, true};
 
-SampleRoot find_root(const std::vector<float>& model_mono) {
-    const auto x = decimate(model_mono, std::min<size_t>(model_mono.size(), most_frames));
-    if (x.size() < window) return {};
+// The note a voice holds where no other read finds one: the rumble under a voice taken off, each window counted by
+// its power, so the pauses weigh next to nothing, and the middle of where its pitch wanders taken as the note.
+void cut_rumble(std::vector<float>& x) {
+    for (int pass = 0; pass < 2; ++pass) { // two one-pole high-passes, 12 dB an octave
+        const float keep = float(std::exp(-2 * M_PI * voice_lowest_hz / rate));
+        float in = 0, out = 0;
+        for (auto& v : x) { out = keep * (out + v - in); in = v; v = out; }
+    }
+}
+
+SampleRoot voice_root(const std::vector<float>& x, const VoiceRead& read) {
+    if (x.size() < read.length) return {};
+    const unsigned count = unsigned((x.size() - read.length) / read.hop + 1);
+    std::vector<float> power(count);
+    for (unsigned w = 0; w < count; ++w)
+        for (unsigned n = 0; n < read.length; ++n) power[w] += x[w * read.hop + n] * x[w * read.hop + n];
+    const float least = *std::max_element(power.begin(), power.end()) * loud * loud;
+    std::vector<Complex> twiddle(size / 2), buffer(size);
+    for (unsigned k = 0; k < size / 2; ++k) twiddle[k] = std::polar(1.0f, float(-2 * M_PI * k / size));
+    struct Sung { float note, power; };
+    std::vector<Sung> sung;
+    std::vector<float> nsdf;
+    double all = 0, pitched = 0, heard_all = 0;
+    const unsigned step = (count + most_windows * 2 - 1) / (most_windows * 2);
+    for (unsigned w = 0; w < count; w += step) {
+        if (power[w] <= 0 || power[w] < least) continue;
+        all += power[w];
+        const Heard heard = window_pitch(&x[size_t(w) * read.hop], buffer, twiddle, nsdf, read.length, read.least);
+        if (heard.hz < voice_lowest_hz || heard.hz > voice_highest_hz) continue;
+        pitched += power[w];
+        const float counts = read.by_clarity ? power[w] * (heard.clarity - read.least) : power[w];
+        heard_all += counts;
+        sung.push_back({69.0f + 12.0f * std::log2(heard.hz / 440.0f), counts});
+    }
+    if (sung.empty() || pitched < read.counted * all) return {};
+    // The pitch most of the sound lies around, then the mean there.
+    double most = 0, mean = 0;
+    size_t windows = 0;
+    for (const auto& centre : sung) {
+        double near = 0, sum = 0;
+        size_t n = 0;
+        for (const auto& s : sung) {
+            if (apart(centre.note, s.note) > wander) continue;
+            near += s.power;
+            sum += double(s.power) * (std::remainder(s.note - centre.note, 12.0f)); // an octave read wrong is the same note
+            ++n;
+        }
+        if (near > most) { most = near; mean = centre.note + sum / near; windows = n; }
+    }
+    if (windows < read.held_windows || most < held * heard_all) return {}; // a phrase, a glide, a hit
+    const double nearest = std::round(mean);
+    SampleRoot out;
+    out.pitch_class = int((long(nearest) % 12 + 12) % 12);
+    out.cents = int(std::lround((mean - nearest) * 100.0));
+    return out;
+}
+
+// The chord or the one steady note of a sound decimated to `rate`.
+SampleRoot steady_root(const std::vector<float>& x) {
     const unsigned count = unsigned((x.size() - window) / hop + 1);
     std::vector<float> level(count);
     float loudest = 0;
@@ -282,6 +354,18 @@ SampleRoot find_root(const std::vector<float>& model_mono) {
     out.pitch_class = int((long(nearest) % 12 + 12) % 12);
     out.cents = int(std::lround((mean - nearest) * 100.0));
     return out;
+}
+
+} // namespace
+
+SampleRoot find_root(const std::vector<float>& model_mono, bool part) {
+    auto x = decimate(model_mono, std::min<size_t>(model_mono.size(), most_frames));
+    if (x.size() < window / 2) return {};
+    const SampleRoot steady = x.size() < window ? SampleRoot {} : steady_root(x);
+    if (steady.found()) return steady;
+    cut_rumble(x);
+    const SampleRoot voice = voice_root(x, long_voice);
+    return voice.found() || !part ? voice : voice_root(x, part_voice);
 }
 
 } // namespace melodee

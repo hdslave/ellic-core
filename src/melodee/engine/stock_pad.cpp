@@ -28,6 +28,7 @@ const FilterTables& filter_tables(float rate) {
         t->one_pole[i] = std::cos(w) == 0 ? 0.0f : float((1.0 - std::sin(w)) / std::cos(w));
         const double c = std::cos(w);
         t->low_one[i] = float(1.0 - ((2.0 - c) - std::sqrt((3.0 - c) * (1.0 - c))));
+        t->ladder[i] = float(1.0 - std::exp(hz * 0.5 * -two_pi / sr));
     }
     t->glide = float(std::exp(-two_pi * (1000.0 / (sr * 1.5))));
     for (auto& m : made)
@@ -59,7 +60,8 @@ unsigned stages(K kind) {
 
 FilterKind kind_of_type(int type) {
     static constexpr K kinds[] {K::Off, K::Lp1, K::Lp2, K::Lp4, K::Lp6, K::Lp8, K::Hp1, K::Hp2, K::Hp4, K::Hp6, K::Hp8,
-                                K::Bp2, K::Bp4, K::Bp6, K::Bp8, K::Bs2, K::Bs4, K::Bs6, K::Bs8, K::Bb2, K::Bb4, K::Bb6, K::Bb8};
+                                K::Bp2, K::Bp4, K::Bp6, K::Bp8, K::Bs2, K::Bs4, K::Bs6, K::Bs8, K::Bb2, K::Bb4, K::Bb6, K::Bb8,
+                                K::Model1, K::Model2, K::Model3, K::Vocal1, K::Vocal2, K::Vocal3};
     if (type == 29) return K::Classic;
     return type > 0 && type < int(std::size(kinds)) ? kinds[type] : K::Off;
 }
@@ -76,18 +78,162 @@ void Filter::coefficients(float cutoff, float reso, float& g_out, float& k_out, 
     g_out = gg; k_out = kk; d_out = 1.0f / (h * (kk + h) + 1.0f);
 }
 
+namespace {
+bool is_vocal(FilterKind kind) { return kind == FilterKind::Vocal1 || kind == FilterKind::Vocal2 || kind == FilterKind::Vocal3; }
+bool is_model(FilterKind kind) { return kind == FilterKind::Model1 || kind == FilterKind::Model2 || kind == FilterKind::Model3; }
+} // namespace
+
+// Vocal 1-3 (FilterS80's 0x26a4370, 0x26a4520, 0x26a41d0): four bands, band n at cutoff x slope + offset on the
+// two-pole table, all with k = 1 / (0.5 + 7.5 reso); a band at 0 takes the band before's values. No glide.
+void Filter::vocal_coefficients(float cutoff, float reso) {
+    static constexpr float places[3][4][2] {
+        {{0x1.07f17ap-1f, 0x1.87df3cp-3f}, {0x1.00e102p-1f, 0x1.5e51fep-2f}, {0x1.a7e7a0p-2f, 0x1.eb4ad0p-2f}, {0, 0}},
+        {{0x1.1a458ep-1f, 0}, {0x1.8770b4p-1f, 0x1.7c9772p-4f}, {0x1.5103b4p-1f, 0x1.ee7062p-3f}, {0, 0}},
+        {{0x1.29c268p-1f, 0}, {0x1.29c268p-1f, 0x1.45b6fcp-3f}, {0x1.29c268p-1f, 0x1.dd29dcp-3f}, {0x1.29c268p-1f, 0x1.2075ccp-2f}}};
+    const auto& p = places[type == FilterKind::Vocal1 ? 0 : type == FilterKind::Vocal2 ? 1 : 2];
+    vk = 1.0f / std::fma(reso, 7.5f, 0.5f);
+    for (unsigned n = 0; n < 4; ++n) {
+        const float place = std::fma(cutoff, p[n][0], p[n][1]);
+        if (n == 3 && place == 0) { vg[3] = vg[2]; vd[3] = vd[2]; break; }
+        const float at = place * 1024.0f;
+        const int i = int(at), j = (i + 1) & ~((i >> 10) & 1);
+        const auto& t = tables->two_pole;
+        vg[n] = std::fma(at - float(i), t[size_t(j)] - t[size_t(i)], t[size_t(i)]);
+        const float h = vg[n] * 0.5f;
+        vd[n] = 1.0f / std::fma(h, vk + h, 1.0f);
+    }
+}
+
+// Vocal 1-3 a frame on one side (0x26a1840): each band two half steps; out the first half step's band passes x gain.
+float Filter::vocal(Side& s, float x) const {
+    static constexpr float gains[3][4] {{1.0f, 0.4f, 0.2f, 0}, {0.6f, 0.3f, 0.2f, 0}, {0.6f, 0.3f, 0.2f, 0.1f}};
+    const auto& gain = gains[type == FilterKind::Vocal1 ? 0 : type == FilterKind::Vocal2 ? 1 : 2];
+    float p[4];
+    for (unsigned n = 0; n < 4; ++n) {
+        const float g = vg[n], dg = vd[n] * g, kg = vk + g;
+        float& lp = s.a[n];
+        float& bp = s.b[n];
+        const float hp1 = std::fma(-kg, bp, x - lp);
+        lp = std::fma(g, bp, lp);
+        const float bp1 = std::fma(hp1, dg, bp);
+        p[n] = bp1 * gain[n];
+        const float hp2 = std::fma(-kg, bp1, x - lp);
+        lp = std::fma(g, bp1, lp);
+        bp = std::fma(hp2, dg, bp1);
+    }
+    return (p[0] + p[2]) + (p[1] + p[3]);
+}
+
+// Model 1-3's coefficients (FilterS80's 0x26a4120, 0x26a47d0, 0x269e990).
+void Filter::model_coefficients(float cutoff, float reso, float& c0, float& c1, float& c2) const {
+    const float at = cutoff * 1024.0f;
+    const int i = int(at), j = (i + 1) & ~((i >> 10) & 1);
+    if (type == FilterKind::Model2) { // the 4-pole state-variable filter's g, k and d
+        const auto& t = tables->two_pole;
+        const float g = std::fma(at - float(i), t[size_t(j)] - t[size_t(i)], t[size_t(i)]);
+        const float k = 1.0f / std::sqrt(std::fma(reso, 7.5f, 0.5f)), h = g * 0.5f;
+        c0 = g; c1 = k; c2 = 1.0f / std::fma(h, k + h, 1.0f);
+        return;
+    }
+    const auto& t = tables->ladder;
+    const float v = std::fma(at - float(i), t[size_t(j)] - t[size_t(i)], t[size_t(i)]), end = t[1024];
+    if (type == FilterKind::Model1) { // 4 stages: feedback -4.5 reso (1 + 0.75 v), its loss made up at 0.0125
+        const float top = std::fma(end, 0.75f, 1.0f) * -4.5f;
+        c0 = float(double(v) * 0.970282516562793);
+        c1 = std::fma(v, 0.75f, 1.0f) * (reso * -4.5f);
+        c2 = std::fma(-(c1 / top), 0.0125f, 1.0f);
+    } else { // Model 3, 3 stages: feedback -9.1 reso (1 + w)^2, w = 0.5537 v, made up at 0.035
+        const float e = float(double(end) * 0.553724512128594) + 1.0f;
+        const float top = (e * -0x1.233332p+3f) * e;
+        c0 = float(double(v) * 0.553724512128594);
+        const float w = c0 + 1.0f;
+        c1 = (w * (reso * -0x1.233332p+3f)) * w;
+        c2 = std::fma(-(c1 / top), 0.035f, 1.0f);
+    }
+}
+
+// Model 1-3 a frame on both sides (0x26a1ec0, 0x26a1b30, 0x26a1c70); the coefficients glide first.
+void Filter::model(float& left, float& right) {
+    const float a = tables->glide;
+    for (unsigned n = 0; n < 3; ++n) mc[n] = (std::fma(a, mc[n] - mc_to[n], mc_to[n]) + 1e-18f) - 1e-18f;
+    float* io[2] {&left, &right};
+    constexpr float up = 1073741824.0f, down = 1.0f / 1073741824.0f;
+    auto clip = [](float v) { return std::min(1073741824.0f, std::max(-1073741824.0f, v)); };
+    for (unsigned side = 0; side < 2; ++side) {
+        float* s = ms[side];
+        if (type == FilterKind::Model2) {
+            const float g = mc[0], kg = -(mc[1] + mc[0]), dg = mc[2] * mc[0], x = *io[side];
+            const float c1 = 0x1.633866p-4f, c2 = 0x1.715476p-2f; // 0.0867237, 0.3606738
+            float& lpa = s[2]; float& bpa = s[0]; float& lpb = s[3]; float& bpb = s[1];
+            const float shaped1 = std::fma(lpa, std::fma(lpa, std::fma(lpa, c1, c2), 1.0f), -lpb);
+            const float hpa1 = std::fma(bpa, kg, x - lpa);
+            lpa = std::fma(bpa, g, lpa);
+            lpb = std::fma(bpb, g, lpb);
+            *io[side] = lpb;
+            const float hpb1 = std::fma(bpb, kg, shaped1);
+            const float shaped2 = std::fma(std::fma(std::fma(lpa, c1, c2), lpa, 1.0f), lpa, -lpb);
+            bpb = std::fma(hpb1, dg, bpb);
+            bpa = std::fma(hpa1, dg, bpa);
+            const float hpb2 = std::fma(bpb, kg, shaped2);
+            lpb = std::fma(bpb, g, lpb);
+            const float hpa2 = std::fma(bpa, kg, x - lpa);
+            lpa = std::fma(bpa, g, lpa);
+            bpb = std::fma(hpb2, dg, bpb);
+            bpa = std::fma(hpa2, dg, bpa);
+            continue;
+        }
+        const float c0 = mc[0], fb = mc[1], gain = mc[2], one = 1.0f - c0, x = *io[side] * up;
+        if (type == FilterKind::Model1) {
+            const float p = ((c0 * c0) * c0) * c0, s1 = std::fma(p, fb, one);
+            const float sum = (s[1] + s[0]) + s[2];
+            const float aa = std::fma(sum, one, x);
+            const float b = std::fma(s[3], fb, std::fma(s[0], one, x));
+            const float e = std::fma(b, one, x);
+            const float f = std::fma(s[1], one, b);
+            const float y1 = clip(std::fma(aa, p, s[3] * s1) * gain);
+            const float hh = std::fma(s[2], one, f);
+            const float v7 = std::fma((f + b) + hh, one, x);
+            const float s0 = std::fma(y1, fb, e);
+            const float y2 = clip(std::fma(v7, p, y1 * s1) * gain);
+            s[0] = s0; s[1] = std::fma(f, one, s0); s[2] = std::fma(hh, one, s[1]); s[3] = y2;
+            *io[side] = y2 * down;
+        } else {
+            const float p = (c0 * c0) * c0, s2 = std::fma(p, fb, one);
+            const float sum = s[0] + s[1];
+            const float v28 = std::fma(sum, one, x);
+            const float v26 = std::fma(s[2], fb, std::fma(s[0], one, x));
+            const float v25 = std::fma(v26, one, x);
+            const float v27 = v26 + std::fma(s[2], fb, v28);
+            const float y1 = clip(std::fma(v28, p, s[2] * s2) * gain);
+            const float v4 = std::fma(v27, one, x);
+            const float y2 = clip(std::fma(v4, p, y1 * s2) * gain);
+            s[0] = std::fma(y1, fb, v25); s[1] = std::fma(y1, fb, v4); s[2] = y2;
+            *io[side] = y2 * down;
+        }
+    }
+}
+
 void Filter::start(FilterKind kind, float cutoff, float reso, float rate, bool single) {
     type = kind;
     one_channel = single;
     tables = &filter_tables(rate);
     sides[0] = sides[1] = Side {};
     if (type == FilterKind::Off) return;
+    if (is_vocal(type)) { vocal_coefficients(cutoff, reso); return; }
+    if (is_model(type)) {
+        model_coefficients(cutoff, reso, mc_to[0], mc_to[1], mc_to[2]);
+        for (unsigned n = 0; n < 3; ++n) mc[n] = mc_to[n];
+        for (auto& s : ms) for (auto& v : s) v = 0;
+        return;
+    }
     coefficients(cutoff, reso, g_to, k_to, d_to);
     g = g_to; k = k_to; d = d_to;
 }
 
 void Filter::aim(float cutoff, float reso) {
-    if (type != FilterKind::Off) coefficients(cutoff, reso, g_to, k_to, d_to);
+    if (is_vocal(type)) vocal_coefficients(cutoff, reso);
+    else if (is_model(type)) model_coefficients(cutoff, reso, mc_to[0], mc_to[1], mc_to[2]);
+    else if (type != FilterKind::Off) coefficients(cutoff, reso, g_to, k_to, d_to);
 }
 
 float Filter::run(Side& s, float x, float gg, float kk, float dd) const {
@@ -219,6 +365,8 @@ float Filter::cascade(Side& s, float x, float gg, float kk, float dd) const {
 
 void Filter::process(float& left, float& right) {
     if (type == FilterKind::Off) return;
+    if (is_vocal(type)) { left = vocal(sides[0], left); right = vocal(sides[1], right); return; }
+    if (is_model(type)) { model(left, right); return; }
     const float a = tables->glide;
     g = a * (g - g_to) + g_to; k = a * (k - k_to) + k_to; d = a * (d - d_to) + d_to;
     left = run(sides[0], left, g, k, d);

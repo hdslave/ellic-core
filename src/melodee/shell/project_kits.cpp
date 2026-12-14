@@ -53,6 +53,7 @@ KitImport import_kit(const Project& from, unsigned track, Track& into, const std
         }
         into.pads[n] = pad;
     }
+    result.loaded.set();
     return result;
 }
 
@@ -81,6 +82,7 @@ KitImport import_bank(const BankFile& from, unsigned bank, Track& into, const st
         into.pads[n] = pad;
         into.pad_fx.at[n] = chain;
         into.set_pad_muted(n, false);
+        result.loaded.set(n);
     }
     return result;
 }
@@ -113,6 +115,7 @@ KitImport import_kit_bank(const Project& from, unsigned track, unsigned from_ban
         into.pads[to] = pad;
         into.pad_fx.at[to] = src.pad_fx.at[n];
         into.set_pad_muted(to, false);
+        result.loaded.set(to);
         ++result.pads;
     }
     into.drop_stale_trims();
@@ -134,11 +137,11 @@ KitImport import_banks(const BankSet& from, const std::array<int8_t, sampler_ban
         const BankFile* bank = nullptr;
         for (const auto& e : from.banks) if (e.from == want) { bank = &e.bank; break; }
         if (!bank) {
-            if (whole) import_bank(BankFile {}, b, into, slot_for); // a bank the file does not hold: emptied
+            if (whole) result.loaded |= import_bank(BankFile {}, b, into, slot_for).loaded; // a bank the file does not hold: emptied
             continue;
         }
         auto r = import_bank(*bank, b, into, slot_for);
-        result.pads += r.pads; result.missing += r.missing;
+        result.pads += r.pads; result.missing += r.missing; result.loaded |= r.loaded;
     }
     into.drop_stale_trims();
     return result;
