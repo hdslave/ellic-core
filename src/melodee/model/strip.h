@@ -112,7 +112,18 @@ static_assert(motion_strip_base + motion_strip_count <= motion_cc && motion_cc <
 // played back to the track's sound as the hand played it: a PLUGIN track's plug-in, a MIDI track's PRESSURE.
 constexpr unsigned motion_pressure = 252;
 static_assert(motion_strip_base + motion_strip_count <= motion_pressure && motion_pressure < motion_cc, "the pressure lane fits below the CC lane");
+// Flex Beat's two lanes, over the master as its page is: the pad playing (0 Empty, 1..15; each point a pick, nothing
+// between) and its mix.
+constexpr unsigned motion_flex = motion_strip_base + motion_strip_count, motion_flex_mix = motion_flex + 1;
+static_assert(motion_flex_mix < motion_pressure, "Flex Beat's lanes fit below the pressure lane");
+constexpr bool is_flex_lane(unsigned param) { return param == motion_flex || param == motion_flex_mix; }
+// Issue 179: the track's own mute (1 muted, 0 not; each point holds), of any track: Seq Record + Mute + the track.
+constexpr unsigned motion_track_mute = motion_flex_mix + 1;
+static_assert(motion_track_mute < motion_pressure, "the track mute's lane fits below the pressure lane");
+constexpr bool is_mute_lane(unsigned param) { return param == motion_track_mute; }
 constexpr bool is_strip_lane(unsigned param) { return param >= motion_strip_base && param < motion_strip_base + motion_strip_count; }
+// The lanes a project file keeps apart from a pad's values (MOTS): older builds took their numbers for those.
+constexpr bool is_late_lane(unsigned param) { return is_strip_lane(param) || is_flex_lane(param) || is_mute_lane(param); }
 constexpr StripPart strip_lane_part(unsigned param) { return strip_lane_parts[(param - motion_strip_base) % motion_strip_count]; }
 // The lane of `part`, or -1 (a switch, the key).
 constexpr int motion_strip(StripPart part) {

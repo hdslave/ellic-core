@@ -8,6 +8,7 @@
 #include "melodee/engine/sample_data.h"
 #include "melodee/engine/stock_pad.h"
 #include "melodee/engine/stream_pager.h"
+#include "melodee/engine/tones.h"
 #include "melodee/engine/voice_tap.h"
 #include "melodee/model/chop_slices.h"
 #include "melodee/model/pad_params.h"
@@ -59,6 +60,10 @@ class SamplerEngine final : public Engine {
 public:
     // The short loop for plain runs (run_plain()); off, every frame takes the full one (the tests compare the two).
     static inline bool plain_runs = true;
+    // Issue 82, Settings > PADS > Slice fade: the frames (at 44.1 kHz) a region's edges inside its file fade over
+    // (edge_gain()), 2 ms unless the setting says longer. Set on the audio thread (Command SliceFade), read there.
+    static inline double edge_frames = 0.002 * dsp::model_rate;
+    static void set_slice_fade(unsigned ms) { edge_frames = std::clamp(ms, 1u, 50u) * 0.001 * dsp::model_rate; }
     static inline thread_local unsigned plain_taken = 0; // runs it played, on this thread (for the tests)
     // Within a short run, the frames of a voice that only holds its sustain, without the tests that cannot change
     // (held_run() in sampler.cpp). Off: frame by frame as before, for the tests that compare the two.
@@ -231,7 +236,7 @@ public:
     void reseed() { seed = 99; layer_turn.fill(0); }
 
 private:
-    struct Voice {
+    struct Voice : TonesTaps { // its taps, for a stretched one (engine/tones.h)
         int pad = -1; // -1 free; sampler_pads: the audition voice's region
         int trigger = -1; // the pad whose hit started it: its own, or one linked to it (its note off releases it)
         const SampleData* sample = nullptr;
@@ -248,24 +253,6 @@ private:
         // began at `step` (the pitch), each faded over `window`, a new one every `hop`.
         bool stretch = false, beats = false;
         double place = 0, advance = 1;
-        // Beats uses taps 0 and 1; Tones up to four (two fading out at a hit while two start on it).
-        std::array<double, 4> tap {};
-        std::array<uint32_t, 4> tap_age {};
-        std::array<bool, 4> tap_on {};
-        std::array<double, 4> tap_from {};             // Tones: where each tap began
-        std::array<float, 4> tap_gain {1, 1, 1, 1};    // Tones: 1, or falling to 0 after a hit cut it
-        // Tones' hits: the next hit ahead of `place` (in its own lap on a kit pad's loop), found by reading
-        // ahead to `hit_scan`, and the last one cut on. Taps do not read across a hit ahead of them; when the place
-        // reaches it, those playing fade out over a short edge and a tap starts on it at full.
-        bool hits = false, hit_ahead = false;
-        double hit_at = 0, hit_scan = 0, hit_last = 0;
-        float hit_before = 0;
-        // Tones: the next tap's start, worked out ahead at `prepare_at` frames into the hop (a voice's own point in it,
-        // so a chord's voices do not all search in the same block).
-        bool prepared = false;
-        uint32_t prepare_at = 0;
-        double next_start = 0;
-        uint32_t window = 1, hop = 1, since_hop = 0;
         unsigned next_tap = 0;
         uint8_t group = 0;
         float gain = 0, left = 0.7071f, right = 0.7071f, fade = 1;
@@ -287,12 +274,14 @@ private:
         bool turned = false;
         uint32_t xfade = 0, total = 0;
         // A one shot's region edges inside the file (a chop's slices, a trimmed
-        // pad): faded over slice_edge so a cut mid-wave does not click.
+        // pad): faded over edge_frames (Slice fade) so a cut mid-wave does not click.
         bool edge_in = false, edge_out = false;
         // A zone of an instrument: its note, what cuts it, its loop's ends, and its stream.
         bool zone = false, loop_held = false, capped = false, starved = false, played = false;
         int key = 0, semis = 0, stream = -1;
         uint32_t off_by = 0, loop_hi = 0, head_end = 0;
+        ZonePart* waits = nullptr;          // no stream was free: the part it opens one of when one is
+        bool gives = false;                 // let go so a waiting voice gets its stream
         float duck = 1, duck_to = 1;        // a gap's short fades
         uint32_t wait = 0;                  // Offset: frames before it starts
         float tail = 0, filter_tail = 0;    // Decay from the end: frames of output it fades (and the filter closes) over
@@ -374,6 +363,7 @@ private:
     Multisample* multi_of(const PadSound& sound) const;
     uint32_t model_frames(uint16_t slot) const; // sample slot `slot`'s length as the project counts it (44.1 kHz); 0 unknown
     void end_stream(Voice& v);
+    void share_streams(); // a block's start: waiting voices take free streams, released ones give theirs
     void stream_from(Voice& v);   // a long sample's voice moved: its stream again from there
     void follow_stream(Voice& v); // and after its block: where it reads, or round its loop
     void came_round(Voice& v);          // a zone's loop went back to its start
@@ -508,28 +498,13 @@ private:
     // `from` and `age`: where the playing tap will read, and its age, when the new one starts.
     double align(const Voice& v, const float* l, const float* r, double from, uint32_t age, double natural);
     void scan_hits(Voice& v, const float* l, const float* r);   // Tones: read ahead for the next hit
-    void cut_on_hit(Voice& v);                                    // Tones: the place reached the hit ahead
     static float hit_energy(const Voice& v, const float* l, const float* r, long at); // 64 frames from `at`, its way
-    unsigned open_tap(Voice& v, double at, uint32_t age);
-    static int playing_tap(const Voice& v);
     static double loop_place(const Voice& v, double at);           // Tones on a kit pad's loop: into the loop's frames
     static double same_lap(const Voice& v, double at);             // Tones on a kit pad's loop: onto the place's lap
     void band_read(const Voice& v, const float* l, const float* r, double at, bool pad_loop, float& out_l, float& out_r);
-    // Tones' band-limited reads, a table a voice for its speed: 33 places between two frames, each a row of weights
-    // summed to one, over `count` frames from `half` - 1 before the frame read. Worked out again when the speed moves
-    // more than 0.5 %. On the heap: 10 kB a voice.
-    struct BandRows {
-        double step = 0;
-        int half = 0, count = 0;
-        std::array<float, 33 * 76> weights {};
-    };
-    std::unique_ptr<std::array<BandRows, max_voices + spare_voices>> band_rows = std::make_unique<std::array<BandRows, max_voices + spare_voices>>();         // Tones: a free tap (else the oldest) from `at`
-    static constexpr double align_seconds = 0.012; // how far either side of its place a tap may start
-    struct AlignScratch {
-        std::array<float, 384> ref {};      // what the playing tap reads over the overlap, a point every 8 frames
-        std::array<float, 8192> span {};    // the mono sound around where it starts, on the same points' grid
-    };
-    std::unique_ptr<AlignScratch> aligning = std::make_unique<AlignScratch>(); // on the heap, as `lane`
+    // On the heap: 10 kB a voice, and align()'s scratch.
+    std::unique_ptr<std::array<BandRows, max_voices + spare_voices>> band_rows = std::make_unique<std::array<BandRows, max_voices + spare_voices>>();
+    std::unique_ptr<TonesTaps::AlignScratch> aligning = std::make_unique<TonesTaps::AlignScratch>();
 };
 
 } // namespace melodee

@@ -96,15 +96,15 @@ inline int step_of_melodee(StockValue k, int v) {
 inline float stock_volume_db(int v) { return v <= 0 ? -INFINITY : 40.0f * std::log10(float(v) / 100.0f) + level_top_db; }
 inline float stock_volume_gain(int v) { return v <= 0 ? 0.0f : std::pow(10.0f, stock_volume_db(v) / 20.0f); }
 
-// Pad layers (roadmap P3): up to four samples on a pad. Layer 1 is the pad's
-// own sample and region; layers 2-4 are each a region of another sample with
+// Pad layers (roadmap P3): up to eight samples on a pad, as MPC 3 has. Layer 1 is the pad's
+// own sample and region; layers 2-8 are each a region of another sample with
 // its tune, level and pan over the pad's. A hit plays every layer its velocity
 // reaches (Velocity, the MPC's default), the next in turn (Cycle) or one at
 // random (Random), as the MPC's layers play. Cycle hold and Random hold
 // pick the same way for each hit by hand, but Note Repeat keeps the layer its
 // first repeat picked until the pad is let go. Every other value of the pad
 // (envelope, filter, play, loop, warp) is the pad's and goes over each.
-constexpr unsigned pad_layers = 4;
+constexpr unsigned pad_layers = 8;
 // Cc (issue 66): the layers whose ranges hold the value a MIDI controller (PadSound::layer_cc, CC 4 first, a hi-hat
 // pedal's) has now play, as Velocity's hold the hit's velocity; 0 counts as 1. Older builds read it as Random hold.
 enum class LayerPlay : uint8_t { Velocity, Cycle, Random, CycleHold, RandomHold, Cc, Count }; // saved: append only
@@ -121,6 +121,21 @@ struct PadLayer {
     int8_t pan = 0;               // over the pad's, -50..50
     uint8_t low = 1, high = 127;  // the velocities it plays under Velocity, the controller's values under Cc
     bool used() const { return sample != no_sample; }
+};
+
+// SampleRef::root when no note is known: not looked for yet (its file still being read), or none (below).
+constexpr int8_t root_unread = -1, root_none = -2;
+constexpr int8_t cents_unread = -128; // SampleRef::cents of a note found by a build that did not keep cents
+
+// The note of the part of its sample a pad plays (engine/root_find.h), for a pad that plays only a part: as the
+// sample's own (SampleRef::root, cents), of the frames `start` to `end` alone. A pad moved off that part has none
+// until it is found again. `keyed`: 16 Levels, chords and a KEYGROUP track count it as the pad's note; a pad trimmed
+// before this was kept plays by its sample's note as it did, and only the tuner shows its part's. Keyed ones are kept
+// in the file (PNOT).
+struct PartNote {
+    uint32_t start = 0, end = 0;
+    int8_t root = root_unread, cents = cents_unread;
+    bool keyed = false;
 };
 
 struct PadSound {
@@ -150,7 +165,7 @@ struct PadSound {
     uint8_t warp = warp_off;      // warp_off, warp_seq, or 50..200 %
     uint8_t beats = 0;            // # Beats for Warp's Seq, 0 from its length
     int16_t gain = 0;             // hundredths of a dB: Normalize (Shift + B2 on Trim)
-    // Roadmap P3: layers 2-4 (the file's LAYR section), layer 1's velocities, and how a hit picks.
+    // Roadmap P3: layers 2-8 (the file's LAYR section), layer 1's velocities, and how a hit picks.
     std::array<PadLayer, pad_layers - 1> layers {};
     uint8_t low_velocity = 1, high_velocity = 127;
     LayerPlay layer_play = LayerPlay::Velocity;
@@ -198,10 +213,16 @@ struct PadSound {
     // Not through the stock app's Knob FX insert: the pad's own route past the drum track's submix (an .xpj's
     // mixable.audioRoute.destination other than 1: a pad Knob FX leaves out, or one Resample Pad made), for Purist.
     bool stock_direct = false;
+    PartNote note {};
+    // Plays a part of its sample, not all of it (`frames` long, 0 not known).
+    bool part(uint32_t frames = 0) const { return start || (end && (!frames || end < frames)); }
+    bool part_noted() const { return (start || end) && note.start == start && note.end == end; } // `note` is of the part it plays now
+    // Its part picked or moved by hand: its note is the pad's, once found.
+    void part_moved() { note = PartNote {start, end, root_unread, cents_unread, true}; }
     uint32_t loop_point() const { return loop_lock ? start : loop_start; }
     bool used() const { return sample != no_sample; }
     bool warped() const { return warp == warp_seq || warp >= warp_min; }
-    // Layer n (0-3) as a PadLayer: 0 is the pad's own sample and region, at no offset.
+    // Layer n (0-7) as a PadLayer: 0 is the pad's own sample and region, at no offset.
     PadLayer layer(unsigned n) const {
         if (n) return layers[(n - 1) % (pad_layers - 1)];
         PadLayer own;
@@ -433,9 +454,6 @@ inline bool set_trim(ZoneTrims& trims, unsigned pad, unsigned zone, unsigned slo
 }
 inline void clear_trims(ZoneTrims& trims, unsigned pad) { for (auto& t : trims) if (t.used() && t.pad == pad) t = ZoneTrim {}; }
 
-// SampleRef::root when no note is known: not looked for yet (its file still being read), or none (below).
-constexpr int8_t root_unread = -1, root_none = -2;
-
 struct SampleRef {
     char path[256] {};  // on the card; empty: free (255 characters: what a project file's text holds)
     char name[28] {};
@@ -450,6 +468,10 @@ struct SampleRef {
     // the project: a pitch class, 0 C .. 11 B. root_none: no single note (a drum, a phrase, a chord, an instrument),
     // and every sample of a project saved before, which plays as a C as it did; root_unread until its file is read.
     int8_t root = root_unread;
+    // How far off that note it sits, -50 .. 50 cents (A = 440 Hz); 0 with no note. The TUNE page's tuner shows it
+    // and Shift + B1 sets the pad's Fine from it. Kept after the root; a file from before has cents_unread, found
+    // again when its file is next read.
+    int8_t cents = cents_unread;
     bool used() const { return path[0] != 0; }
     // A multisampled instrument, by what it is called: an .sfz, an MPC keygroup
     // program (.xpm, the MPC 3's .xty), a Logic EXS24 instrument (.exs), one

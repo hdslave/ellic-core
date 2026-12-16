@@ -31,12 +31,12 @@ inline const char* track_midi_in_name(TrackMidiIn in) {
     static const char* const names[] {"Any", "External", "USB"};
     return names[unsigned(in) % unsigned(TrackMidiIn::Count)];
 }
-// What a Program Change in does (MidiConfig::program_change): nothing; Sequence: 1..16 launches that sequence;
+// What a Program Change in does (MidiConfig::program_change): nothing; Scene: 1..16 launches that sequence;
 // Plug-in: the plug-in of each track the message reaches loads that preset (the Bank Select CCs before it pick the
 // bank of 128). Plain numbers, so 0/1 read as the off/on of older settings files.
 constexpr uint8_t program_off = 0, program_sequence = 1, program_plugin = 2, program_choices = 3;
 inline const char* program_change_name(unsigned value) {
-    static const char* const names[] {"Off", "Sequence", "Plug-in"};
+    static const char* const names[] {"Off", "Scene", "Plug-in"};
     return names[value % program_choices];
 }
 // How a knob sends its turns (MidiConfig::preset_knob), by the names DAWs' MIDI mapping uses: Absolute its position;
@@ -68,13 +68,17 @@ struct MidiConfig {
     uint8_t remote_channel = 0;
     uint8_t track_cc = 102, pattern_cc = 103, scene_cc = 104, preset_cc = 0, preset_knob = knob_binary_offset;
     uint8_t play_cc = 0, record_cc = 0;
+    // The Looper's (issue 151), a press each, as the transport's: the loop in hand recorded, closed, overdubbed or played
+    // (its one-button cycle), played or stopped, its last pass undone or redone, and the next loop taken in hand.
+    uint8_t loop_record_cc = 0, loop_play_cc = 0, loop_undo_cc = 0, loop_next_cc = 0;
     unsigned cv_ppqn() const { return unsigned(cv_base) * cv_division; }
     bool operator==(const MidiConfig& o) const {
         return port == o.port && in_channel == o.in_channel && out_channel == o.out_channel && pad_in == o.pad_in &&
                pad_out == o.pad_out && sync_in == o.sync_in && sync_out == o.sync_out && thru == o.thru &&
                program_change == o.program_change && send_program == o.send_program && cv_out == o.cv_out && cv_base == o.cv_base && cv_division == o.cv_division &&
                remote_channel == o.remote_channel && track_cc == o.track_cc && pattern_cc == o.pattern_cc && scene_cc == o.scene_cc &&
-               preset_cc == o.preset_cc && preset_knob == o.preset_knob && play_cc == o.play_cc && record_cc == o.record_cc;
+               preset_cc == o.preset_cc && preset_knob == o.preset_knob && play_cc == o.play_cc && record_cc == o.record_cc &&
+               loop_record_cc == o.loop_record_cc && loop_play_cc == o.loop_play_cc && loop_undo_cc == o.loop_undo_cc && loop_next_cc == o.loop_next_cc;
     }
     bool operator!=(const MidiConfig& o) const { return !(*this == o); }
 };
@@ -100,7 +104,9 @@ template <class Out> void write_midi_config(Out& out, const MidiConfig& m) {
         << "\nremote_channel=" << int(m.remote_channel) << "\nremote_track_cc=" << int(m.track_cc)
         << "\nremote_pattern_cc=" << int(m.pattern_cc) << "\nremote_scene_cc=" << int(m.scene_cc)
         << "\nremote_preset_cc=" << int(m.preset_cc) << "\nremote_preset_knob=" << int(m.preset_knob)
-        << "\nremote_play_cc=" << int(m.play_cc) << "\nremote_record_cc=" << int(m.record_cc) << '\n';
+        << "\nremote_play_cc=" << int(m.play_cc) << "\nremote_record_cc=" << int(m.record_cc)
+        << "\nremote_loop_record_cc=" << int(m.loop_record_cc) << "\nremote_loop_play_cc=" << int(m.loop_play_cc)
+        << "\nremote_loop_undo_cc=" << int(m.loop_undo_cc) << "\nremote_loop_next_cc=" << int(m.loop_next_cc) << '\n';
 }
 // One key=value; false when the key is not MIDI Config's.
 inline bool read_midi_config(MidiConfig& m, const std::string& key, int value) {
@@ -126,6 +132,10 @@ inline bool read_midi_config(MidiConfig& m, const std::string& key, int value) {
     else if (key == "remote_preset_knob") m.preset_knob = uint8_t(clamp(value, 0, knob_modes - 1));
     else if (key == "remote_play_cc") m.play_cc = uint8_t(clamp(value, 0, 127));
     else if (key == "remote_record_cc") m.record_cc = uint8_t(clamp(value, 0, 127));
+    else if (key == "remote_loop_record_cc") m.loop_record_cc = uint8_t(clamp(value, 0, 127));
+    else if (key == "remote_loop_play_cc") m.loop_play_cc = uint8_t(clamp(value, 0, 127));
+    else if (key == "remote_loop_undo_cc") m.loop_undo_cc = uint8_t(clamp(value, 0, 127));
+    else if (key == "remote_loop_next_cc") m.loop_next_cc = uint8_t(clamp(value, 0, 127));
     else return false;
     return true;
 }

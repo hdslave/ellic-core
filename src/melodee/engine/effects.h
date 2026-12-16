@@ -57,6 +57,12 @@ struct EffectClock {
     // Patterns play on with `song` counting up (each loops on its own; the place never goes back): none.
     bool looping = false;
     double loop_from = 0, loop_to = 0;
+    // melodee-hdslave: where the bars count from, in quarter notes as `song` counts them, and how many whole bars came
+    // before it. The Song: 0 and 0. Patterns with a time signature of their own (issue 93): the lead pattern's launch
+    // in another signature starts the bars again there, in the new signature, so a bar's start is
+    // bar_from + n bars of sig_beats / sig_unit, not a multiple of one bar from the top.
+    double bar_from = 0;
+    uint32_t bars_before = 0;
 };
 // The live host's clock, which its render workers read too. A print host (EngineHost::Lean) renders beside it on
 // another thread with its own: it points effect_clock_now at that for its thread at the start of each block.

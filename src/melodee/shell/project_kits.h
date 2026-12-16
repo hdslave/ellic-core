@@ -21,7 +21,8 @@ int kit_track(const Project& from);
 // That kit onto `into`, which becomes a kit track with its pads, their effects and the kit's own values
 // (its filter, Follow, Cloud); its patterns, mix and track chain are its own still. `slot_for` gives this
 // project's sample slot for a file (-1: none free, the pad stays empty).
-struct KitImport { unsigned pads = 0, missing = 0, replaced = 0; };
+// `loaded`: the pads of `into` it wrote, their sends and outputs numbered as where they come from (model/kit_effects.h).
+struct KitImport { unsigned pads = 0, missing = 0, replaced = 0; KitPads loaded; };
 KitImport import_kit(const Project& from, unsigned track, Track& into, const std::function<int(const SampleRef&)>& slot_for);
 // A bank file onto bank `bank` (0-7) of the kit `into`: its sixteen pads and their chains replace that
 // bank's, their mutes cleared; the other banks, the kit's own values and its patterns stay.

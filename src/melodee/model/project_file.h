@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Kerem Kilic (Ellic Studio)
 #pragma once
+#include "melodee/model/kit_effects.h"
 #include "melodee/model/print.h"
 #include "melodee/model/project.h"
 #include <array>
@@ -35,6 +36,7 @@ struct BankFile {
     std::array<Chain, bank_pads> chains;          // each pad's own (PadFX)
     // The files: the pads' own first (at most one a pad), then their layers' (roadmap P3, BLSM).
     std::array<SampleRef, bank_pads * pad_layers> samples {};
+    KitEffects effects;                           // the buses and submixes its pads use (BFXB, BFXS); none in an older file
     BankFile() { for (auto& c : chains) c.size = pad_slots; }
     unsigned used() const;                        // pads with a sound
 };

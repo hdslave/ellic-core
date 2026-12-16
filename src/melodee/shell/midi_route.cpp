@@ -57,6 +57,9 @@ RemoteJob remote_cc(const MidiConfig& config, unsigned channel, unsigned cc, uns
     // The transport's (issue 7): a press, 64 or more; its let go (below 64) taken and nothing done.
     if (cc == config.play_cc) return value >= 64 ? RemoteJob {K::Play, 0} : RemoteJob {K::Ignored, 0};
     if (cc == config.record_cc) return value >= 64 ? RemoteJob {K::Record, 0} : RemoteJob {K::Ignored, 0};
+    for (auto [loop_cc, job] : {std::pair<uint8_t, K> {config.loop_record_cc, K::LoopRecord}, {config.loop_play_cc, K::LoopPlay},
+                                {config.loop_undo_cc, K::LoopUndo}, {config.loop_next_cc, K::LoopNext}}) // issue 151
+        if (cc == loop_cc) return value >= 64 ? RemoteJob {job, 0} : RemoteJob {K::Ignored, 0};
     return {};
 }
 
